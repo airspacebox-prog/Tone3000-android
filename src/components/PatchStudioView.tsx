@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? '已直接從 takiviko/tone3000-plugin (android-port) 修改 8 個檔案產出真實 git diff，並通過 g++ -std=c++17 -Wall -Wextra（含 1 進 2 出 / 16-bit / Full-Speed 44.1 kHz 測試）、UsbfsTransport 語法檢查與 git apply --check。'
+                    ? 'Patch v2：已直接從 takiviko/tone3000-plugin (android-port) 修改 15 個檔案產出真實 git diff（含 1 進 2 出、16-bit、Full-Speed 44.1 kHz、EINTR 防護、feedback ±5% 與緩衝區上限防護、ISO_ASAP 自動退回、以及平板螢幕即時 USB 診斷資訊），並通過 g++ -std=c++17 -Wall -Wextra 測試與 git apply --check。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
