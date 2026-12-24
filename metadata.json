@@ -1,0 +1,6 @@
+{
+  "name": "TONE3000 USB Direct Repair Studio",
+  "description": "針對 Hotone Jogg（1 進 2 出）與聯想小新 Pad Pro 2022（Android 14）的 TONE3000 USB Direct 音訊修復診斷與 Patch 產生工作台。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

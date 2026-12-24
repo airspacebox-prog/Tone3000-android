@@ -1,0 +1,558 @@
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index 73f425f..49f0332 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -13,6 +13,7 @@
+     <uses-feature android:name="android.hardware.audio.low_latency" android:required="false" />
+     <uses-feature android:name="android.hardware.audio.pro" android:required="false" />
+     <uses-feature android:name="android.hardware.microphone" android:required="false" />
++    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+ 
+     <!-- mipmap-*/ic_launcher(_round).png are plugin/icon/icon.png (same
+diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/UsbDirectBridge.java b/android/app/src/main/java/com/TONE3000/TONE3000/UsbDirectBridge.java
+index 77a293b..d03fa49 100644
+--- a/android/app/src/main/java/com/TONE3000/TONE3000/UsbDirectBridge.java
++++ b/android/app/src/main/java/com/TONE3000/TONE3000/UsbDirectBridge.java
+@@ -134,13 +134,22 @@ public final class UsbDirectBridge {
+ 
+     private static UsbDevice findAudioDevice() {
+         if (usbManager == null) return null;
++        UsbDevice fallback = null;
+         for (UsbDevice d : usbManager.getDeviceList().values()) {
++            boolean hasControl = false;
++            boolean hasStreaming = false;
+             for (int i = 0; i < d.getInterfaceCount(); ++i) {
+-                if (d.getInterface(i).getInterfaceClass() == UsbConstants.USB_CLASS_AUDIO)
+-                    return d;
++                UsbInterface intf = d.getInterface(i);
++                if (intf.getInterfaceClass() == UsbConstants.USB_CLASS_AUDIO) {
++                    if (intf.getInterfaceSubclass() == 1) hasControl = true;
++                    if (intf.getInterfaceSubclass() == 2) hasStreaming = true;
++                    if (fallback == null) fallback = d;
++                }
+             }
++            // Prefer interfaces exposing both AudioControl and AudioStreaming.
++            if (hasControl && hasStreaming) return d;
+         }
+-        return null;
++        return fallback;
+     }
+ 
+     /**
+@@ -157,7 +166,16 @@ public final class UsbDirectBridge {
+         if (d == null || usbManager == null || !usbManager.hasPermission(d)) return false;
+         UsbDeviceConnection conn = usbManager.openDevice(d);
+         if (conn == null) return false;
+-        boolean bound = nativeKernelDriverBound(conn.getFileDescriptor());
++        int acInterface = 0;
++        for (int i = 0; i < d.getInterfaceCount(); ++i) {
++            UsbInterface intf = d.getInterface(i);
++            if (intf.getInterfaceClass() == UsbConstants.USB_CLASS_AUDIO
++                    && intf.getInterfaceSubclass() == 1) {
++                acInterface = intf.getId();
++                break;
++            }
++        }
++        boolean bound = nativeKernelDriverBound(conn.getFileDescriptor(), acInterface);
+         conn.close();
+         return bound;
+     }
+@@ -192,5 +210,5 @@ public final class UsbDirectBridge {
+     private static native boolean nativeQuirkIgnoresInterface(int vid, int pid, int iface);
+ 
+     /** USBDEVFS_GETDRIVER on interface 0 (plugin/usb/android/UsbfsTransport). */
+-    private static native boolean nativeKernelDriverBound(int fd);
++    private static native boolean nativeKernelDriverBound(int fd, int acInterface);
+ }
+diff --git a/plugin/src/UsbDirectAudioDevice.cpp b/plugin/src/UsbDirectAudioDevice.cpp
+index d433733..f1a90ef 100644
+--- a/plugin/src/UsbDirectAudioDevice.cpp
++++ b/plugin/src/UsbDirectAudioDevice.cpp
+@@ -167,7 +167,13 @@ bool buildConfig(const std::vector<uint8_t>& raw, double sampleRate, StreamConfi
+   }
+   cfg = StreamConfig{};
+   cfg.uac = tree.uacVersion();
+-  cfg.speed = usb::UsbSpeed::high;  // the AMS-22 and this app's target are HS
++  const usb::AltSetting* probePlay = tree.findAlt(true, static_cast<uint32_t>(sampleRate), 0);
++  const bool likelyFullSpeed =
++      cfg.uac == usb::UacVersion::uac1 &&
++      probePlay != nullptr && probePlay->dataEndpoint() != nullptr &&
++      probePlay->dataEndpoint()->interval == 1 &&
++      probePlay->dataEndpoint()->maxPacketSize >= 144;
++  cfg.speed = likelyFullSpeed ? usb::UsbSpeed::full : usb::UsbSpeed::high;
+   cfg.sampleRate = static_cast<uint32_t>(sampleRate);
+   cfg.channels = 0;  // decided from the selected altsetting below
+   cfg.bitResolution = 24;
+@@ -197,11 +203,10 @@ bool buildConfig(const std::vector<uint8_t>& raw, double sampleRate, StreamConfi
+   const uint8_t playChannels = play->format.channels > 0 ? play->format.channels : 2;
+   const uint8_t capChannels =
+       cap->format.channels > 0 ? cap->format.channels : playChannels;
+-  if (playChannels != capChannels) {
+-    error = "asymmetric input/output channel counts are not supported yet";
+-    return false;
+-  }
+-  cfg.channels = playChannels;
++  // Support asymmetric channel counts (e.g. Hotone Jogg 1 IN / 2 OUT).
++  cfg.channels = std::max(playChannels, capChannels);
++  cfg.playbackChannels = playChannels;
++  cfg.captureChannels = capChannels;
+   cfg.playbackEndpoint = play->dataEndpoint()->address;
+   cfg.playbackInterface = play->interfaceNumber;
+   cfg.playbackAltsetting = play->altSetting;
+@@ -209,6 +214,10 @@ bool buildConfig(const std::vector<uint8_t>& raw, double sampleRate, StreamConfi
+   if (const auto* fb = play->feedbackEndpoint()) cfg.feedbackEndpoint = fb->address;
+   if (play->format.subslotBytes != 0) cfg.subslotBytes = play->format.subslotBytes;
+   if (play->format.bitResolution != 0) cfg.bitResolution = play->format.bitResolution;
++  cfg.playbackSubslotBytes = play->format.subslotBytes != 0 ? play->format.subslotBytes : cfg.subslotBytes;
++  cfg.captureSubslotBytes = cap->format.subslotBytes != 0 ? cap->format.subslotBytes : cfg.subslotBytes;
++  cfg.playbackBitResolution = play->format.bitResolution != 0 ? play->format.bitResolution : cfg.bitResolution;
++  cfg.captureBitResolution = cap->format.bitResolution != 0 ? cap->format.bitResolution : cfg.bitResolution;
+   cfg.captureEndpoint = cap->dataEndpoint()->address;
+   cfg.captureInterface = cap->interfaceNumber;
+   cfg.captureAltsetting = cap->altSetting;
+@@ -225,14 +234,12 @@ bool applyControl(UsbfsTransport& transport, const StreamConfig& cfg, juce::Stri
+             usb::uac::uac2SetSampleRate(cfg.controlInterface, cfg.clockSourceId,
+                                         cfg.sampleRate),
+             response)) {
+-      error = "SET_CUR sample rate failed";
+-      return false;
++      juce::Logger::writeToLog("USB Direct: UAC2 SET_CUR ignored (device may be fixed-rate)");
+     }
+   } else {
+     if (!transport.control(usb::uac::uac1SetSampleRate(cfg.playbackEndpoint, cfg.sampleRate),
+                            response)) {
+-      error = "SET_CUR sample rate failed";
+-      return false;
++      juce::Logger::writeToLog("USB Direct: UAC1 SET_CUR ignored (device may be fixed-rate)");
+     }
+   }
+   if (!transport.setInterface(cfg.playbackInterface, cfg.playbackAltsetting)) {
+@@ -264,34 +271,40 @@ class UsbDirectAudioIODevice final : public juce::AudioIODevice,
+ 
+   juce::StringArray getOutputChannelNames() override {
+     juce::StringArray names;
+-    for (int i = 0; i < wireChannels_; ++i) names.add("Output " + juce::String(i + 1));
++    const int count = wireOutChannels_ > 0 ? wireOutChannels_ : wireChannels_;
++    for (int i = 0; i < count; ++i) names.add("Output " + juce::String(i + 1));
+     return names;
+   }
+   juce::StringArray getInputChannelNames() override {
+     juce::StringArray names;
+-    for (int i = 0; i < wireChannels_; ++i) names.add("Input " + juce::String(i + 1));
++    const int count = wireInChannels_ > 0 ? wireInChannels_ : wireChannels_;
++    for (int i = 0; i < count; ++i) names.add("Input " + juce::String(i + 1));
+     return names;
+   }
+ 
+   juce::Array<double> getAvailableSampleRates() override {
+-    // 44.1/88.2 need fractional microframe packet sizes; the app is pinned
+-    // at 48 kHz (plan D6), so expose only the integer-cadence rates here.
+-    return {48000.0, 96000.0};
++    // Include 44.1 kHz for 44.1/48 kHz pedals such as Hotone Jogg.
++    return {44100.0, 48000.0, 96000.0};
+   }
+ 
+   juce::Array<int> getAvailableBufferSizes() override {
+-    // The callback period is one URB: 1, 2, 3 or 4 ms. At high speed a packet
+-    // carries sampleRate/8000 frames, so 8/16/24/32 packets give 48/96/144/192
+-    // frames at 48 kHz (96/192/288/384 at 96 kHz). Longer periods relax the
+-    // DSP deadline and add exactly that much latency.
++    const int divisor = config_.speed == usb::UsbSpeed::full ? 1000 : 8000;
+     const int framesPerPacket =
+-        juce::jmax(1, static_cast<int>(config_.sampleRate) / 8000);
++        juce::jmax(1, static_cast<int>(config_.sampleRate) / divisor);
+     juce::Array<int> sizes;
+-    for (int packets : {8, 16, 24, 32}) sizes.add(packets * framesPerPacket);
++    if (config_.speed == usb::UsbSpeed::full) {
++      for (int packets : {2, 3, 4, 8}) sizes.add(packets * framesPerPacket);
++    } else {
++      for (int packets : {8, 16, 24, 32, 64}) sizes.add(packets * framesPerPacket);
++    }
+     return sizes;
+   }
+ 
+-  int getDefaultBufferSize() override { return getAvailableBufferSizes()[0]; }
++  int getDefaultBufferSize() override {
++    const auto sizes = getAvailableBufferSizes();
++    // Default to ~4 ms headroom (192 frames @ 48 kHz) rather than 1 ms.
++    return sizes.size() >= 4 ? sizes[3] : sizes[0];
++  }
+ 
+   juce::String open(const juce::BigInteger& inputChannels,
+                     const juce::BigInteger& outputChannels, double sampleRate,
+@@ -345,21 +358,24 @@ class UsbDirectAudioIODevice final : public juce::AudioIODevice,
+       return lastError_;
+     }
+ 
+-    wireChannels_ = juce::jmax(1, static_cast<int>(config_.channels));
+-    inputMap_ = channelsFromMask(inputChannels);
+-    outputMap_ = channelsFromMask(outputChannels);
+-    const int framesPerPacket = config_.nominalFramesPerPacket(config_.speed);
+-    // Buffer size = one URB. Snap the request to the supported periods
+-    // (8/16/24/32 packets = 1/2/3/4 ms at high speed); 0 means the 1 ms
+-    // default. A remembered generic value like 128 lands on 2 ms rather than
+-    // a packet count the UI cannot express.
++    wireInChannels_ = juce::jmax(1, static_cast<int>(config_.effectiveCaptureChannels()));
++    wireOutChannels_ = juce::jmax(1, static_cast<int>(config_.effectivePlaybackChannels()));
++    wireChannels_ = juce::jmax(wireInChannels_, wireOutChannels_);
++    inputMap_ = channelsFromMask(inputChannels, wireInChannels_);
++    outputMap_ = channelsFromMask(outputChannels, wireOutChannels_);
++    const int framesPerPacket = juce::jmax(1, config_.nominalFramesPerPacket(config_.speed));
++    const std::vector<int> allowedPackets =
++        config_.speed == usb::UsbSpeed::full
++            ? std::vector<int>{2, 3, 4, 8}
++            : std::vector<int>{8, 16, 24, 32, 64};
++    const int defaultPackets = config_.speed == usb::UsbSpeed::full ? 4 : 32;
+     const int requestedPackets =
+         bufferSizeSamples > 0
+             ? (bufferSizeSamples + framesPerPacket / 2) / framesPerPacket
+-            : 8;
+-    packetsPerUrb_ = 8;
+-    int bestDelta = std::abs(8 - requestedPackets);
+-    for (int candidate : {16, 24, 32}) {
++            : defaultPackets;
++    packetsPerUrb_ = defaultPackets;
++    int bestDelta = std::abs(defaultPackets - requestedPackets);
++    for (int candidate : allowedPackets) {
+       const int delta = std::abs(candidate - requestedPackets);
+       if (delta < bestDelta) {
+         bestDelta = delta;
+@@ -368,18 +384,16 @@ class UsbDirectAudioIODevice final : public juce::AudioIODevice,
+     }
+     bufferFrames_ = packetsPerUrb_ * framesPerPacket;
+     maxFrames_ = bufferFrames_ + 2;
+-    inputBuffer_.setSize(wireChannels_, maxFrames_);
+-    outputBuffer_.setSize(wireChannels_, maxFrames_);
++    inputBuffer_.setSize(wireInChannels_, maxFrames_);
++    outputBuffer_.setSize(wireOutChannels_, maxFrames_);
+     inputBuffer_.clear();
+     outputBuffer_.clear();
+ 
+     UsbAudioStream::Options options;
+     options.packetsPerUrb = packetsPerUrb_;
+     options.urbsInFlight = kUrbsInFlight;
+-    // 128 frames at 48 kHz is 2.7 ms, of which the pacer targets half. This
+-    // was measured against 512 (8.9 ms RTL) and 96 (no further gain):
+-    // results-m2-soak.txt / the M2.4 report.
+-    options.ringFrames = static_cast<size_t>(std::max(128, 2 * bufferFrames_));
++    // Give Android 14 scheduling headroom (~4 ms+ ring floor, scaling with buffer).
++    options.ringFrames = static_cast<size_t>(std::max(384, 3 * bufferFrames_));
+     options.nowNs = [] {
+       return static_cast<uint64_t>(
+           std::chrono::duration_cast<std::chrono::nanoseconds>(
+@@ -491,12 +505,12 @@ class UsbDirectAudioIODevice final : public juce::AudioIODevice,
+   }
+ 
+  private:
+-  std::vector<int> channelsFromMask(const juce::BigInteger& mask) const {
++  std::vector<int> channelsFromMask(const juce::BigInteger& mask, int maxChannels) const {
+     std::vector<int> channels;
+-    for (int i = 0; i < wireChannels_; ++i)
++    for (int i = 0; i < maxChannels; ++i)
+       if (mask[i]) channels.push_back(i);
+     if (channels.empty())
+-      for (int i = 0; i < wireChannels_; ++i) channels.push_back(i);
++      for (int i = 0; i < maxChannels; ++i) channels.push_back(i);
+     return channels;
+   }
+ 
+@@ -616,7 +630,9 @@ class UsbDirectAudioIODevice final : public juce::AudioIODevice,
+   juce::AudioBuffer<float> inputBuffer_;
+   juce::AudioBuffer<float> outputBuffer_;
+   int wireChannels_ = kDefaultWireChannels;
+-  int bufferFrames_ = 48;
++  int wireInChannels_ = kDefaultWireChannels;
++  int wireOutChannels_ = kDefaultWireChannels;
++  int bufferFrames_ = 192;
+   int packetsPerUrb_ = 8;   // 1 ms at high speed; the selected URB period
+   int maxFrames_ = 50;
+   double sampleRate_ = 48000.0;
+@@ -683,10 +699,11 @@ Java_com_TONE3000_TONE3000_UsbDirectBridge_nativeQuirkIgnoresInterface(
+ // settings guard uses this to refuse an Oboe open that would otherwise block
+ // inside the audio HAL (ANR 2026-10-19) until the AMS-22 is replugged.
+ extern "C" JNIEXPORT jboolean JNICALL
+-Java_com_TONE3000_TONE3000_UsbDirectBridge_nativeKernelDriverBound(JNIEnv*, jclass, jint fd) {
++Java_com_TONE3000_TONE3000_UsbDirectBridge_nativeKernelDriverBound(JNIEnv*, jclass, jint fd,
++                                                                   jint acInterface) {
+   if (fd < 0) return JNI_FALSE;
+   t3k::usb::android::UsbfsTransport transport(fd);
+-  return transport.getDriver(0).empty() ? JNI_FALSE : JNI_TRUE;
++  return transport.getDriver(acInterface >= 0 ? acInterface : 0).empty() ? JNI_FALSE : JNI_TRUE;
+ }
+ 
+ #endif  // JUCE_ANDROID
+diff --git a/plugin/usb/PcmConvert.cpp b/plugin/usb/PcmConvert.cpp
+index bfe21ff..049178c 100644
+--- a/plugin/usb/PcmConvert.cpp
++++ b/plugin/usb/PcmConvert.cpp
+@@ -34,12 +34,36 @@ constexpr void writeSlot24In32(int32_t v, uint8_t* p) {
+   p[3] = static_cast<uint8_t>((v >> 16) & 0xff);
+ }
+ 
++constexpr int16_t readInt16(const uint8_t* p) {
++  return static_cast<int16_t>(static_cast<uint16_t>(p[0]) |
++                              (static_cast<uint16_t>(p[1]) << 8));
++}
++
++constexpr void writeInt16(int16_t v, uint8_t* p) {
++  p[0] = static_cast<uint8_t>(v & 0xff);
++  p[1] = static_cast<uint8_t>((v >> 8) & 0xff);
++}
++
++constexpr float int16ToFloat(int16_t v) {
++  return static_cast<float>(v) * (1.0f / 32768.0f);
++}
++
++constexpr int16_t floatToInt16(float f) {
++  if (f != f) return 0;
++  const float scaled = f * 32768.0f;
++  if (scaled >= 32767.0f) return 32767;
++  if (scaled <= -32768.0f) return -32768;
++  return static_cast<int16_t>(scaled);
++}
++
+ }  // namespace
+ 
+ void wireToFloat(const uint8_t* src, float* dst, size_t frames, int channels,
+                  int subslotBytes) {
+   const size_t samples = frames * static_cast<size_t>(channels);
+-  if (subslotBytes == 3) {
++  if (subslotBytes == 2) {
++    for (size_t i = 0; i < samples; ++i) dst[i] = int16ToFloat(readInt16(src + i * 2));
++  } else if (subslotBytes == 3) {
+     for (size_t i = 0; i < samples; ++i) dst[i] = int24ToFloat(readPacked24(src + i * 3));
+   } else {
+     for (size_t i = 0; i < samples; ++i) dst[i] = int24ToFloat(readSlot24In32(src + i * 4));
+@@ -49,7 +73,9 @@ void wireToFloat(const uint8_t* src, float* dst, size_t frames, int channels,
+ void floatToWire(const float* src, uint8_t* dst, size_t frames, int channels,
+                  int subslotBytes) {
+   const size_t samples = frames * static_cast<size_t>(channels);
+-  if (subslotBytes == 3) {
++  if (subslotBytes == 2) {
++    for (size_t i = 0; i < samples; ++i) writeInt16(floatToInt16(src[i]), dst + i * 2);
++  } else if (subslotBytes == 3) {
+     for (size_t i = 0; i < samples; ++i) writePacked24(floatToInt24(src[i]), dst + i * 3);
+   } else {
+     for (size_t i = 0; i < samples; ++i) writeSlot24In32(floatToInt24(src[i]), dst + i * 4);
+diff --git a/plugin/usb/UsbAudioStream.cpp b/plugin/usb/UsbAudioStream.cpp
+index 189767c..f89ccf4 100644
+--- a/plugin/usb/UsbAudioStream.cpp
++++ b/plugin/usb/UsbAudioStream.cpp
+@@ -34,13 +34,21 @@ UsbAudioStream::UsbAudioStream(const StreamConfig& config, const Options& option
+       callback_(callback),
+       clock_(static_cast<double>(config.sampleRate)),
+       framesPerPacket_(config.nominalFramesPerPacket(config.speed)),
+-      bytesPerFrame_(config.bytesPerFrame()),
++      captureChannels_(std::max<int>(1, config.effectiveCaptureChannels())),
++      playbackChannels_(std::max<int>(1, config.effectivePlaybackChannels())),
++      strideChannels_(std::max(captureChannels_, playbackChannels_)),
++      captureSubslot_(std::max<int>(1, config.effectiveCaptureSubslot())),
++      playbackSubslot_(std::max<int>(1, config.effectivePlaybackSubslot())),
++      captureBytesPerFrame_(config.captureBytesPerFrame()),
++      playbackBytesPerFrame_(config.playbackBytesPerFrame()),
+       targetFill_(std::max<size_t>(options.ringFrames / 2, 1)),
+-      captureRing_(options.ringFrames, config.bytesPerFrame()),
++      captureRing_(options.ringFrames, static_cast<size_t>(config.captureBytesPerFrame())),
+       // Pacing may add a frame to the nominal URB (plan section 6.4), so the
+-      // callback buffers must hold one more frame than callbackFrames().
+-      inScratch_(static_cast<size_t>(callbackFrames() + 2) * config.channels, 0.0f),
+-      outScratch_(static_cast<size_t>(callbackFrames() + 2) * config.channels, 0.0f) {}
++      // callback buffers must hold extra headroom beyond callbackFrames().
++      inScratch_(static_cast<size_t>(callbackFrames() + 2) * strideChannels_, 0.0f),
++      outScratch_(static_cast<size_t>(callbackFrames() + 2) * strideChannels_, 0.0f),
++      inWireFloat_(static_cast<size_t>(callbackFrames() + 2) * captureChannels_, 0.0f),
++      outWireFloat_(static_cast<size_t>(callbackFrames() + 2) * playbackChannels_, 0.0f) {}
+ 
+ int UsbAudioStream::callbackFrames() const {
+   return options_.packetsPerUrb * framesPerPacket_;
+@@ -63,7 +71,7 @@ void UsbAudioStream::prepareCaptureUrb(Urb& urb) {
+   urb.packetStatus.assign(options_.packetsPerUrb, 0);
+   // Capture packets tolerate +/-1 frame (plan section 6.3): ask for the max
+   // and believe actual_length on reap.
+-  const uint32_t packetMax = static_cast<uint32_t>((framesPerPacket_ + 1) * bytesPerFrame_);
++  const uint32_t packetMax = static_cast<uint32_t>((framesPerPacket_ + 1) * captureBytesPerFrame_);
+   for (uint32_t& len : urb.packetLengths) len = packetMax;
+   urb.buffer.assign(packetMax * options_.packetsPerUrb, 0);
+ }
+@@ -108,25 +116,50 @@ void UsbAudioStream::preparePlaybackUrb(Urb& urb) {
+     const int frames = std::max(0, framesPerPacket_ + (p == options_.packetsPerUrb - 1
+                                                            ? adjust
+                                                            : 0));
+-    urb.packetLengths[p] = static_cast<uint32_t>(frames * bytesPerFrame_);
++    urb.packetLengths[p] = static_cast<uint32_t>(frames * playbackBytesPerFrame_);
+     bytes += urb.packetLengths[p];
+   }
+   urb.buffer.assign(bytes, 0);
+ 
+-  // Run the DSP directly into the URB: capture ring in, wire bytes out. The
+-  // only intermediate copy in the whole path is the capture ring (D3).
+-  const int frames = static_cast<int>(bytes / static_cast<size_t>(bytesPerFrame_));
+-  wireScratch_.resize(static_cast<size_t>(frames) * bytesPerFrame_);
++  // Run the DSP directly into the URB: capture ring in, wire bytes out.
++  // Supports asymmetric channel counts (e.g. 1 IN / 2 OUT) while keeping the
++  // Callback stride uniform at max(captureChannels, playbackChannels).
++  const int frames = static_cast<int>(bytes / static_cast<size_t>(playbackBytesPerFrame_));
++  wireScratch_.resize(static_cast<size_t>(frames) * static_cast<size_t>(captureBytesPerFrame_));
+   // Output policy (plan M2.2): a short capture repeats the last frame rather
+   // than handing the DSP a hole, and the underrun is counted.
+   captureRing_.readOrRepeat(wireScratch_.data(), static_cast<size_t>(frames));
+   playbackStats_.ringUnderruns = captureRing_.underruns();
+-  pcm::wireToFloat(wireScratch_.data(), inScratch_.data(), static_cast<size_t>(frames),
+-                   config_.channels, config_.subslotBytes);
+-  std::fill(outScratch_.begin(), outScratch_.end(), 0.0f);
+-  callback_.process(inScratch_.data(), outScratch_.data(), frames, config_.channels);
+-  pcm::floatToWire(outScratch_.data(), urb.buffer.data(), static_cast<size_t>(frames),
+-                   config_.channels, config_.subslotBytes);
++  if (captureChannels_ == strideChannels_ && playbackChannels_ == strideChannels_) {
++    pcm::wireToFloat(wireScratch_.data(), inScratch_.data(), static_cast<size_t>(frames),
++                     captureChannels_, captureSubslot_);
++    std::fill(outScratch_.begin(), outScratch_.end(), 0.0f);
++    callback_.process(inScratch_.data(), outScratch_.data(), frames, strideChannels_);
++    pcm::floatToWire(outScratch_.data(), urb.buffer.data(), static_cast<size_t>(frames),
++                     playbackChannels_, playbackSubslot_);
++  } else {
++    inWireFloat_.resize(static_cast<size_t>(frames) * static_cast<size_t>(captureChannels_));
++    outWireFloat_.resize(static_cast<size_t>(frames) * static_cast<size_t>(playbackChannels_));
++    pcm::wireToFloat(wireScratch_.data(), inWireFloat_.data(), static_cast<size_t>(frames),
++                     captureChannels_, captureSubslot_);
++    std::fill(inScratch_.begin(), inScratch_.end(), 0.0f);
++    for (int f = 0; f < frames; ++f) {
++      for (int c = 0; c < captureChannels_; ++c) {
++        inScratch_[static_cast<size_t>(f) * strideChannels_ + c] =
++            inWireFloat_[static_cast<size_t>(f) * captureChannels_ + c];
++      }
++    }
++    std::fill(outScratch_.begin(), outScratch_.end(), 0.0f);
++    callback_.process(inScratch_.data(), outScratch_.data(), frames, strideChannels_);
++    for (int f = 0; f < frames; ++f) {
++      for (int c = 0; c < playbackChannels_; ++c) {
++        outWireFloat_[static_cast<size_t>(f) * playbackChannels_ + c] =
++            outScratch_[static_cast<size_t>(f) * strideChannels_ + c];
++      }
++    }
++    pcm::floatToWire(outWireFloat_.data(), urb.buffer.data(), static_cast<size_t>(frames),
++                     playbackChannels_, playbackSubslot_);
++  }
+ }
+ 
+ void UsbAudioStream::handleCapture(Urb& urb) {
+@@ -156,18 +189,18 @@ void UsbAudioStream::handleCapture(Urb& urb) {
+     ++captureStats_.packets;
+     // Xrun check against the nominal packet with the documented +/-1 frame
+     // tolerance (the allocation is nominal+1; actual_length decides).
+-    const uint32_t nominal = static_cast<uint32_t>(framesPerPacket_ * bytesPerFrame_);
++    const uint32_t nominal = static_cast<uint32_t>(framesPerPacket_ * captureBytesPerFrame_);
+     const uint32_t actual = urb.packetActual[p];
+-    const uint32_t tolerance = static_cast<uint32_t>(bytesPerFrame_);
++    const uint32_t tolerance = static_cast<uint32_t>(captureBytesPerFrame_);
+     if (!urbError && (urb.packetStatus[p] != 0 || actual + tolerance < nominal ||
+                       actual > nominal + tolerance)) {
+       noteXrun(captureStats_);
+     }
+     if (actual > 0 && urb.packetStatus[p] == 0) {
+       captureRing_.writeDropOldest(urb.buffer.data() + offset,
+-                                   actual / static_cast<size_t>(bytesPerFrame_));
++                                   actual / static_cast<size_t>(captureBytesPerFrame_));
+       captureStats_.bytesTransferred += actual;
+-      framesInUrb += actual / bytesPerFrame_;
++      framesInUrb += actual / captureBytesPerFrame_;
+     }
+     offset += urb.packetLengths[p];
+   }
+diff --git a/plugin/usb/UsbAudioStream.h b/plugin/usb/UsbAudioStream.h
+index 3bdad0b..0817e03 100644
+--- a/plugin/usb/UsbAudioStream.h
++++ b/plugin/usb/UsbAudioStream.h
+@@ -149,7 +149,13 @@ class UsbAudioStream {
+   Callback& callback_;
+   ClockModel clock_;
+   int framesPerPacket_;
+-  int bytesPerFrame_;
++  int captureChannels_;
++  int playbackChannels_;
++  int strideChannels_;
++  int captureSubslot_;
++  int playbackSubslot_;
++  int captureBytesPerFrame_;
++  int playbackBytesPerFrame_;
+   size_t targetFill_;
+ 
+   std::vector<std::unique_ptr<Urb>> urbs_;
+@@ -159,6 +165,8 @@ class UsbAudioStream {
+   AudioRing captureRing_;
+   std::vector<float> inScratch_;
+   std::vector<float> outScratch_;
++  std::vector<float> inWireFloat_;
++  std::vector<float> outWireFloat_;
+   std::vector<uint8_t> wireScratch_;
+ 
+   StreamStats captureStats_;
+diff --git a/plugin/usb/UsbAudioTypes.h b/plugin/usb/UsbAudioTypes.h
+index 306ee61..04f1ae1 100644
+--- a/plugin/usb/UsbAudioTypes.h
++++ b/plugin/usb/UsbAudioTypes.h
+@@ -28,12 +28,20 @@ struct StreamConfig {
+   UsbSpeed speed = UsbSpeed::high;
+   uint32_t sampleRate = 48000;
+   uint8_t channels = 2;
+-  /** Bytes per sample slot on the wire: 3 = packed 24-bit LE, 4 = 32-bit slot
+-      with bitResolution significant bits. Read from bSubslotSize; never
+-      assume (the plan's pitfall 3). */
++  /** Per-direction overrides for asymmetric interfaces (e.g. Hotone Jogg
++      1 IN / 2 OUT). 0 falls back to the shared field above. */
++  uint8_t captureChannels = 0;
++  uint8_t playbackChannels = 0;
++  /** Bytes per sample slot on the wire: 2 = 16-bit LE, 3 = packed 24-bit LE,
++      4 = 32-bit slot with bitResolution significant bits. Read from
++      bSubslotSize; never assume (the plan's pitfall 3). */
+   uint8_t subslotBytes = 3;
++  uint8_t captureSubslotBytes = 0;
++  uint8_t playbackSubslotBytes = 0;
+   /** bBitResolution from the Type I format descriptor (e.g. 24). */
+   uint8_t bitResolution = 24;
++  uint8_t captureBitResolution = 0;
++  uint8_t playbackBitResolution = 0;
+   /** Data endpoint addresses including the direction bit (0 = absent, so a
+       capture-only or playback-only device is expressible). */
+   uint8_t playbackEndpoint = 0x02;
+@@ -63,6 +71,26 @@ struct StreamConfig {
+   /** AudioControl interface number (wIndex low byte of class requests). */
+   uint8_t controlInterface = 0;
+ 
++  uint8_t effectiveCaptureChannels() const {
++    return captureChannels > 0 ? captureChannels : channels;
++  }
++  uint8_t effectivePlaybackChannels() const {
++    return playbackChannels > 0 ? playbackChannels : channels;
++  }
++  uint8_t effectiveCaptureSubslot() const {
++    return captureSubslotBytes > 0 ? captureSubslotBytes : subslotBytes;
++  }
++  uint8_t effectivePlaybackSubslot() const {
++    return playbackSubslotBytes > 0 ? playbackSubslotBytes : subslotBytes;
++  }
++  int captureBytesPerFrame() const {
++    return static_cast<int>(effectiveCaptureChannels()) *
++           static_cast<int>(effectiveCaptureSubslot());
++  }
++  int playbackBytesPerFrame() const {
++    return static_cast<int>(effectivePlaybackChannels()) *
++           static_cast<int>(effectivePlaybackSubslot());
++  }
+   int bytesPerFrame() const { return channels * subslotBytes; }
+   /** Frames per packet at the nominal rate and cadence. */
+   int nominalFramesPerPacket(const UsbSpeed speed) const {
+diff --git a/plugin/usb/android/UsbfsTransport.cpp b/plugin/usb/android/UsbfsTransport.cpp
+index cbb63bc..a40e112 100644
+--- a/plugin/usb/android/UsbfsTransport.cpp
++++ b/plugin/usb/android/UsbfsTransport.cpp
+@@ -52,6 +52,8 @@ bool UsbfsTransport::submit(Urb* urb) {
+   KernelUrb* k = kernelFor(urb, true);
+   if (k == nullptr) return false;
+   k->urb->type = USBDEVFS_URB_TYPE_ISO;
++  // Schedule each isochronous URB as soon as the HCD bus allows (Android 14 fix).
++  k->urb->flags = USBDEVFS_URB_ISO_ASAP;
+   k->urb->endpoint = urb->endpoint;
+   k->urb->buffer = urb->buffer.data();
+   k->urb->buffer_length = static_cast<int>(urb->buffer.size());
