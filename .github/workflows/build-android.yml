@@ -1,0 +1,60 @@
+name: Build TONE3000 Android APK (Hotone Jogg Patched)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-android.yml"
+      - "public/tone3000-hotone-jogg-usb-direct.patch"
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+
+      - name: Clone takiviko/tone3000-plugin (android-port) with submodules
+        run: |
+          git clone --depth 1 --branch android-port --recurse-submodules --shallow-submodules \
+            https://github.com/takiviko/tone3000-plugin.git t3k-src
+
+      - name: Apply Hotone Jogg USB Direct patch
+        run: |
+          git -C t3k-src apply --check "$GITHUB_WORKSPACE/public/tone3000-hotone-jogg-usb-direct.patch"
+          git -C t3k-src apply "$GITHUB_WORKSPACE/public/tone3000-hotone-jogg-usb-direct.patch"
+          echo "Hotone Jogg USB Direct patch applied successfully."
+
+      - name: Install host dependencies for juceaide
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git pkg-config libfreetype-dev libfontconfig1-dev
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK, NDK 27.2.12479018 & CMake 4.1.2
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platforms;android-36
+            build-tools;36.0.0
+            platform-tools
+            ndk;27.2.12479018
+            cmake;4.1.2
+
+      - name: Build Debug APK (DSP compiled at -O3)
+        working-directory: t3k-src/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tone3000-hotone-jogg-debug-apk
+          path: t3k-src/android/app/build/outputs/apk/debug/*.apk

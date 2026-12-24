@@ -35,35 +35,33 @@ export function buildUnifiedPatch(selectedIds: string[], params: PatchParams): s
 }
 
 export function buildGithubActionsWorkflow(): string {
-  return `name: Build TONE3000 Android APK (USB Direct Patched)
+  return `name: Build TONE3000 Android APK (Hotone Jogg Patched)
 
 on:
   workflow_dispatch:
   push:
-    branches: [android-port]
+    branches: [main]
+    paths:
+      - ".github/workflows/build-android.yml"
+      - "public/tone3000-hotone-jogg-usb-direct.patch"
 
 jobs:
   build-android:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout android-port branch
+      - name: Checkout patch repo
         uses: actions/checkout@v4
-        with:
-          ref: android-port
-          submodules: recursive
 
-      - name: Apply Hotone Jogg USB Direct patch (if not already applied)
+      - name: Clone takiviko/tone3000-plugin (android-port) with submodules
         run: |
-          if [ -f "tone3000-hotone-jogg-usb-direct.patch" ]; then
-            if git apply --check tone3000-hotone-jogg-usb-direct.patch 2>/dev/null; then
-              git apply tone3000-hotone-jogg-usb-direct.patch
-              echo "Patch applied successfully."
-            else
-              echo "Patch already applied or conflicts detected; continuing with current source."
-            fi
-          else
-            echo "No patch file found at repo root; building existing source."
-          fi
+          git clone --depth 1 --branch android-port --recurse-submodules --shallow-submodules \\
+            https://github.com/takiviko/tone3000-plugin.git t3k-src
+
+      - name: Apply Hotone Jogg USB Direct patch
+        run: |
+          git -C t3k-src apply --check "$GITHUB_WORKSPACE/public/tone3000-hotone-jogg-usb-direct.patch"
+          git -C t3k-src apply "$GITHUB_WORKSPACE/public/tone3000-hotone-jogg-usb-direct.patch"
+          echo "Hotone Jogg USB Direct patch applied successfully."
 
       - name: Install host dependencies for juceaide
         run: |
@@ -87,7 +85,7 @@ jobs:
             cmake;4.1.2
 
       - name: Build Debug APK (DSP compiled at -O3)
-        working-directory: android
+        working-directory: t3k-src/android
         run: |
           chmod +x ./gradlew
           ./gradlew :app:assembleDebug --no-daemon
@@ -96,7 +94,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tone3000-hotone-jogg-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: t3k-src/android/app/build/outputs/apk/debug/*.apk
 `;
 }
 
