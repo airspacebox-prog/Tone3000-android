@@ -46,10 +46,24 @@ jobs:
   build-android:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout android-port branch
         uses: actions/checkout@v4
         with:
+          ref: android-port
           submodules: recursive
+
+      - name: Apply Hotone Jogg USB Direct patch (if not already applied)
+        run: |
+          if [ -f "tone3000-hotone-jogg-usb-direct.patch" ]; then
+            if git apply --check tone3000-hotone-jogg-usb-direct.patch 2>/dev/null; then
+              git apply tone3000-hotone-jogg-usb-direct.patch
+              echo "Patch applied successfully."
+            else
+              echo "Patch already applied or conflicts detected; continuing with current source."
+            fi
+          else
+            echo "No patch file found at repo root; building existing source."
+          fi
 
       - name: Install host dependencies for juceaide
         run: |

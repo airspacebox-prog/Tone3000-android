@@ -1,0 +1,62 @@
+name: Build TONE3000 Android APK (USB Direct Patched)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [android-port]
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout android-port branch
+        uses: actions/checkout@v4
+        with:
+          ref: android-port
+          submodules: recursive
+
+      - name: Apply Hotone Jogg USB Direct patch (if not already applied)
+        run: |
+          if [ -f "tone3000-hotone-jogg-usb-direct.patch" ]; then
+            if git apply --check tone3000-hotone-jogg-usb-direct.patch 2>/dev/null; then
+              git apply tone3000-hotone-jogg-usb-direct.patch
+              echo "Patch applied successfully."
+            else
+              echo "Patch already applied or conflicts detected; continuing with current source."
+            fi
+          else
+            echo "No patch file found at repo root; building existing source."
+          fi
+
+      - name: Install host dependencies for juceaide
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git pkg-config libfreetype-dev libfontconfig1-dev
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK, NDK 27.2.12479018 & CMake 4.1.2
+        uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platforms;android-36
+            build-tools;36.0.0
+            platform-tools
+            ndk;27.2.12479018
+            cmake;4.1.2
+
+      - name: Build Debug APK (DSP compiled at -O3)
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tone3000-hotone-jogg-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
