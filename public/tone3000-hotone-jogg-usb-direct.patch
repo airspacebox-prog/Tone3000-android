@@ -1,5 +1,5 @@
 diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
-index 73f425f..053e33b 100644
+index 73f425f..49f0332 100644
 --- a/android/app/src/main/AndroidManifest.xml
 +++ b/android/app/src/main/AndroidManifest.xml
 @@ -13,6 +13,7 @@
@@ -10,26 +10,11 @@ index 73f425f..053e33b 100644
      <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
  
      <!-- mipmap-*/ic_launcher(_round).png are plugin/icon/icon.png (same
-@@ -25,7 +26,8 @@
-         android:icon="@mipmap/ic_launcher"
-         android:roundIcon="@mipmap/ic_launcher_round"
-         android:allowBackup="false"
--        android:hardwareAccelerated="true">
-+        android:hardwareAccelerated="true"
-+        android:theme="@style/AppTheme">
- 
-         <activity
-             android:name=".MainActivity"
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
-index e9fc93a..ea2460a 100644
+index e9fc93a..ae52366 100644
 --- a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
-@@ -5,9 +5,16 @@ import android.content.Intent;
- import android.content.SharedPreferences;
- import android.content.pm.ApplicationInfo;
- import android.content.pm.PackageManager;
-+import android.graphics.Color;
-+import android.graphics.drawable.ColorDrawable;
+@@ -8,6 +8,10 @@ import android.content.pm.PackageManager;
  import android.os.Build;
  import android.os.Bundle;
  import android.util.Log;
@@ -37,23 +22,14 @@ index e9fc93a..ea2460a 100644
 +import android.view.Window;
 +import android.view.WindowInsets;
 +import android.view.WindowInsetsController;
-+import android.view.WindowManager;
  
  import java.io.File;
  import java.io.IOException;
-@@ -60,6 +67,7 @@ public class MainActivity extends JuceActivity
-         }
- 
-         super.onCreate (savedInstanceState);
-+        applyImmersiveMode();
-     }
- 
-     private boolean isDebuggable()
-@@ -80,6 +88,69 @@ public class MainActivity extends JuceActivity
+@@ -80,6 +84,64 @@ public class MainActivity extends JuceActivity
          UsbDirectBridge.ensurePermission (this);
  
          requestNotificationsOnce();
-+        applyImmersiveMode();
++        scheduleImmersiveBars();
 +    }
 +
 +    @Override
@@ -62,60 +38,55 @@ index e9fc93a..ea2460a 100644
 +        super.onWindowFocusChanged (hasFocus);
 +
 +        if (hasFocus)
-+            applyImmersiveMode();
++            scheduleImmersiveBars();
 +    }
 +
++    // Deferred and guarded: JUCE 9's JuceActivity already runs initEdgeToEdge()
++    // and cutout mode, so we only ask the attached decor view to hide the
++    // transient system bars once layout is ready.
 +    @SuppressWarnings ("deprecation")
-+    private void applyImmersiveMode()
++    private void scheduleImmersiveBars()
 +    {
-+        Window window = getWindow();
++        final Window window = getWindow();
 +        if (window == null)
 +            return;
 +
-+        window.setBackgroundDrawable (new ColorDrawable (Color.BLACK));
-+        window.setStatusBarColor (Color.TRANSPARENT);
-+        window.setNavigationBarColor (Color.TRANSPARENT);
++        final View decor = window.getDecorView();
++        if (decor == null)
++            return;
 +
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
++        decor.post (() ->
 +        {
-+            WindowManager.LayoutParams lp = window.getAttributes();
-+            if (lp != null && lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES)
++            try
 +            {
-+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-+                window.setAttributes (lp);
-+            }
-+        }
++                if (isFinishing() || isDestroyed())
++                    return;
 +
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-+        {
-+            window.setStatusBarContrastEnforced (false);
-+            window.setNavigationBarContrastEnforced (false);
-+        }
-+
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
-+        {
-+            window.setDecorFitsSystemWindows (false);
-+            WindowInsetsController controller = window.getInsetsController();
-+            if (controller != null)
-+            {
-+                controller.hide (WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-+                controller.setSystemBarsBehavior (WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
++                {
++                    WindowInsetsController controller = decor.getWindowInsetsController();
++                    if (controller != null)
++                    {
++                        controller.hide (WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
++                        controller.setSystemBarsBehavior (WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
++                    }
++                }
++                else
++                {
++                    decor.setSystemUiVisibility (
++                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
++                        | View.SYSTEM_UI_FLAG_FULLSCREEN
++                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
++                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
++                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
++                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
++                }
 +            }
-+        }
-+        else
-+        {
-+            View decor = window.getDecorView();
-+            if (decor != null)
++            catch (Throwable t)
 +            {
-+                decor.setSystemUiVisibility (
-+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-+                    | View.SYSTEM_UI_FLAG_FULLSCREEN
-+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-+                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
++                Log.w ("TONE3000", "Immersive bars unavailable", t);
 +            }
-+        }
++        });
      }
  
      @Override
@@ -174,39 +145,6 @@ index 77a293b..d03fa49 100644
 -    private static native boolean nativeKernelDriverBound(int fd);
 +    private static native boolean nativeKernelDriverBound(int fd, int acInterface);
  }
-diff --git a/android/app/src/main/res/values-v28/styles.xml b/android/app/src/main/res/values-v28/styles.xml
-new file mode 100644
-index 0000000..b96d682
---- /dev/null
-+++ b/android/app/src/main/res/values-v28/styles.xml
-@@ -0,0 +1,11 @@
-+<?xml version="1.0" encoding="utf-8"?>
-+<resources>
-+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
-+        <item name="android:windowBackground">@android:color/black</item>
-+        <item name="android:colorBackground">@android:color/black</item>
-+        <item name="android:statusBarColor">@android:color/transparent</item>
-+        <item name="android:navigationBarColor">@android:color/transparent</item>
-+        <item name="android:windowFullscreen">true</item>
-+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
-+    </style>
-+</resources>
-diff --git a/android/app/src/main/res/values/styles.xml b/android/app/src/main/res/values/styles.xml
-new file mode 100644
-index 0000000..bc48441
---- /dev/null
-+++ b/android/app/src/main/res/values/styles.xml
-@@ -0,0 +1,10 @@
-+<?xml version="1.0" encoding="utf-8"?>
-+<resources>
-+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
-+        <item name="android:windowBackground">@android:color/black</item>
-+        <item name="android:colorBackground">@android:color/black</item>
-+        <item name="android:statusBarColor">@android:color/transparent</item>
-+        <item name="android:navigationBarColor">@android:color/transparent</item>
-+        <item name="android:windowFullscreen">true</item>
-+    </style>
-+</resources>
 diff --git a/plugin/include/UsbDirectAudioDevice.h b/plugin/include/UsbDirectAudioDevice.h
 index 635002f..01b065c 100644
 --- a/plugin/include/UsbDirectAudioDevice.h
@@ -634,20 +572,23 @@ index d433733..f8e3116 100644
  
  #endif  // JUCE_ANDROID
 diff --git a/plugin/ui/NativeEditor.cpp b/plugin/ui/NativeEditor.cpp
-index fd0d1ee..c7b73c2 100644
+index fd0d1ee..3babd10 100644
 --- a/plugin/ui/NativeEditor.cpp
 +++ b/plugin/ui/NativeEditor.cpp
-@@ -265,9 +265,11 @@ void NativeEditor::parentHierarchyChanged() {
+@@ -265,9 +265,13 @@ void NativeEditor::parentHierarchyChanged() {
    // constructor's design-size guess would stick. The displays aren't known
    // at construction time but are once we're parented; the window's own
    // bounds aren't reliable yet (they can still be a placeholder).
-+  // Use logicalBounds (full display incl. cutout / hidden system bars) so
-+  // immersive fullscreen fills the screen edge-to-edge.
-   if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
+-  if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay())
 -    setSize(juce::roundToInt(display->userBounds.getWidth()),
 -            juce::roundToInt(display->userBounds.getHeight()));
-+    setSize(juce::roundToInt(display->logicalBounds.getWidth()),
-+            juce::roundToInt(display->logicalBounds.getHeight()));
++  // Use logicalBounds (full display incl. cutout / hidden system bars) so
++  // the editor fills the screen edge-to-edge; fall back to userBounds if empty.
++  if (auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
++    const auto bounds = display->logicalBounds.isEmpty() ? display->userBounds : display->logicalBounds;
++    if (!bounds.isEmpty())
++      setSize(juce::roundToInt(bounds.getWidth()), juce::roundToInt(bounds.getHeight()));
++  }
  #endif
  #if !(JUCE_IOS || JUCE_ANDROID)
    if (auto* window = dynamic_cast<juce::DocumentWindow*>(getTopLevelComponent())) {
