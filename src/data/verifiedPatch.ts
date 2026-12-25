@@ -1,4 +1,4 @@
-// Auto-generated from public/tone3000-hotone-jogg-usb-direct.patch (Patch v4.11)
+// Auto-generated from public/tone3000-hotone-jogg-usb-direct.patch (Patch v4.13)
 export const VERIFIED_HOTONE_PATCH = `diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
 index 73f425f..49f0332 100644
 --- a/android/app/src/main/AndroidManifest.xml
@@ -12,10 +12,15 @@ index 73f425f..49f0332 100644
  
      <!-- mipmap-*/ic_launcher(_round).png are plugin/icon/icon.png (same
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
-index e9fc93a..ae52366 100644
+index e9fc93a..0f72692 100644
 --- a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
-@@ -8,6 +8,10 @@ import android.content.pm.PackageManager;
+@@ -5,9 +5,16 @@ import android.content.Intent;
+ import android.content.SharedPreferences;
+ import android.content.pm.ApplicationInfo;
+ import android.content.pm.PackageManager;
++import android.graphics.Color;
++import android.graphics.drawable.ColorDrawable;
  import android.os.Build;
  import android.os.Bundle;
  import android.util.Log;
@@ -23,13 +28,21 @@ index e9fc93a..ae52366 100644
 +import android.view.Window;
 +import android.view.WindowInsets;
 +import android.view.WindowInsetsController;
++import android.view.WindowManager;
  
  import java.io.File;
  import java.io.IOException;
-@@ -80,6 +84,64 @@ public class MainActivity extends JuceActivity
+@@ -80,6 +87,86 @@ public class MainActivity extends JuceActivity
          UsbDirectBridge.ensurePermission (this);
  
          requestNotificationsOnce();
++        scheduleImmersiveBars();
++    }
++
++    @Override
++    protected void onResume()
++    {
++        super.onResume();
 +        scheduleImmersiveBars();
 +    }
 +
@@ -62,6 +75,21 @@ index e9fc93a..ae52366 100644
 +            {
 +                if (isFinishing() || isDestroyed())
 +                    return;
++
++                // Keep the screen awake while the app is open on stage/practice.
++                window.addFlags (WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++
++                // Keep underlying window surfaces pure black so a 1 px rounding gap
++                // or nav divider never flashes white (e.g. Razer Edge 2400x1080).
++                window.setBackgroundDrawable (new ColorDrawable (Color.BLACK));
++                decor.setBackgroundColor (Color.BLACK);
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
++                    window.setNavigationBarDividerColor (Color.BLACK);
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && Build.VERSION.SDK_INT < 35)
++                {
++                    window.setNavigationBarColor (Color.BLACK);
++                    window.setStatusBarColor (Color.BLACK);
++                }
 +
 +                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
 +                {
@@ -160,10 +188,77 @@ index 635002f..01b065c 100644
  
  // True when snd-usb-audio is still bound to the AudioControl interface (a
 diff --git a/plugin/src/StandaloneAudioSettings.cpp b/plugin/src/StandaloneAudioSettings.cpp
-index 3303d27..8dcdc28 100644
+index 3303d27..cc6d4fd 100644
 --- a/plugin/src/StandaloneAudioSettings.cpp
 +++ b/plugin/src/StandaloneAudioSettings.cpp
-@@ -194,8 +194,11 @@ void StandaloneAudioSettings::changeListenerCallback(juce::ChangeBroadcaster*) {
+@@ -39,6 +39,11 @@ constexpr int kMaxActiveInputChannels = 2;
+ // to JUCE's own "audioSetup" / "shouldMuteInput" values).
+ constexpr auto kRememberedSetupsKey = "t3kDeviceSetups";
+ constexpr auto kPoliciesAppliedKey = "t3kAudioPoliciesApplied";
++#if JUCE_ANDROID
++constexpr auto kLastDeviceTypeKey = "t3kLastDeviceType";
++constexpr auto kLastInputDeviceKey = "t3kLastInputDevice";
++constexpr auto kLastOutputDeviceKey = "t3kLastOutputDevice";
++#endif
+ 
+ juce::StandalonePluginHolder* holder() {
+ #if JucePlugin_Build_Standalone && !JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP
+@@ -154,6 +159,54 @@ StandaloneAudioSettings::StandaloneAudioSettings(TONE3000Processor& p,
+                                     ? dm->getCurrentAudioDevice()->getName()
+                                     : juce::String("none")));
+       applyRememberedOrPreferredSetup();
++    } else if (auto* h = holder(); h != nullptr && h->settings != nullptr) {
++      // Restore the user's last Android driver ("USB Direct" / "Oboe") and
++      // input/output device names. JUCE loads audioSetup before "USB Direct"
++      // is registered, so without this Android always fell back to Oboe.
++      auto* p = h->settings.get();
++      const auto savedType = p->getValue(kLastDeviceTypeKey).trim();
++      const auto savedIn = p->getValue(kLastInputDeviceKey);
++      const auto savedOut = p->getValue(kLastOutputDeviceKey);
++
++      auto hasDevices = [&](const juce::String& typeName) {
++        for (auto* type : dm->getAvailableDeviceTypes()) {
++          if (type->getTypeName() == typeName) {
++            type->scanForDevices();
++            return !type->getDeviceNames(false).isEmpty() ||
++                   !type->getDeviceNames(true).isEmpty();
++          }
++        }
++        return false;
++      };
++
++      if (savedType.isNotEmpty() && savedType != dm->getCurrentAudioDeviceType() &&
++          hasDevices(savedType)) {
++        dm->setCurrentAudioDeviceType(savedType, true);
++      }
++
++      if (savedType.isEmpty() || savedType == dm->getCurrentAudioDeviceType()) {
++        if (auto* currentType = dm->getCurrentDeviceTypeObject()) {
++          currentType->scanForDevices();
++          auto setup = dm->getAudioDeviceSetup();
++          bool changed = false;
++          if (savedIn.isNotEmpty() && currentType->getDeviceNames(true).contains(savedIn) &&
++              setup.inputDeviceName != savedIn) {
++            setup.inputDeviceName = savedIn;
++            changed = true;
++          }
++          if (savedOut.isNotEmpty() && currentType->getDeviceNames(false).contains(savedOut) &&
++              setup.outputDeviceName != savedOut) {
++            setup.outputDeviceName = savedOut;
++            changed = true;
++          }
++          if (changed) {
++            setup.sampleRate = 0;
++            setup.bufferSize = 0;
++            dm->setAudioDeviceSetup(setup, true);
++          }
++        }
++        applyRememberedOrPreferredSetup();
++      }
+     }
+   }
+ #endif
+@@ -194,8 +247,11 @@ void StandaloneAudioSettings::changeListenerCallback(juce::ChangeBroadcaster*) {
            juce::String(device->getInputLatencyInSamples()) + " / out " +
            juce::String(device->getOutputLatencyInSamples()) + " samples, xruns " +
            juce::String(device->getXRunCount());
@@ -176,7 +271,7 @@ index 3303d27..8dcdc28 100644
        juce::Logger::writeToLog(line);
      }
    }
-@@ -311,14 +314,17 @@ juce::var StandaloneAudioSettings::getState() {
+@@ -311,14 +367,17 @@ juce::var StandaloneAudioSettings::getState() {
    obj->setProperty("xrunCount", device != nullptr ? device->getXRunCount() : 0);
    double driftPpm = 0.0;
    bool hasDrift = false;
@@ -194,6 +289,29 @@ index 3303d27..8dcdc28 100644
  
    obj->setProperty("hasControlPanel", device != nullptr && device->hasControlPanel());
    obj->setProperty("hearYourself",
+@@ -1068,6 +1127,22 @@ bool StandaloneAudioSettings::computeFeedbackRisk() const {
+ juce::var StandaloneAudioSettings::finishApply(const juce::String& error) {
+   if (error.isEmpty()) {
+     rememberCurrentSetup();
++#if JUCE_ANDROID
++    // Persist driver + device names eagerly so Android killing the process
++    // never drops the user's audio interface selection.
++    if (auto* dm = deviceManager()) {
++      if (auto* h = holder(); h != nullptr && h->settings != nullptr) {
++        auto* p = h->settings.get();
++        const auto setup = dm->getAudioDeviceSetup();
++        p->setValue(kLastDeviceTypeKey, dm->getCurrentAudioDeviceType());
++        p->setValue(kLastInputDeviceKey, setup.inputDeviceName);
++        p->setValue(kLastOutputDeviceKey, setup.outputDeviceName);
++        if (auto* pf = dynamic_cast<juce::PropertiesFile*>(p))
++          pf->saveIfNeeded();
++        h->saveAudioDeviceState();
++      }
++    }
++#endif
+     applyMonitoringPolicy();
+   } else {
+     // Failures are rare and were the hardest thing to diagnose remotely;
 diff --git a/plugin/src/UsbDirectAudioDevice.cpp b/plugin/src/UsbDirectAudioDevice.cpp
 index d433733..f8e3116 100644
 --- a/plugin/src/UsbDirectAudioDevice.cpp
@@ -1106,10 +1224,10 @@ index 29a7950..8bb4fbb 100644
    bool tunerShown_ = false;
  };
 diff --git a/plugin/ui/views/PluginRoot.cpp b/plugin/ui/views/PluginRoot.cpp
-index 9aaa2e6..f3d26d9 100644
+index 9aaa2e6..e3e467d 100644
 --- a/plugin/ui/views/PluginRoot.cpp
 +++ b/plugin/ui/views/PluginRoot.cpp
-@@ -3,15 +3,46 @@
+@@ -3,15 +3,51 @@
  #include "core/Design.h"
  #include "core/Help.h"
  #include "core/NoDefaultFocus.h"
@@ -1125,8 +1243,8 @@ index 9aaa2e6..f3d26d9 100644
  // Faceplate.tsx PLATE_HEIGHT; the toast floats 24px above it.
  constexpr int kToastGap = 24;
 +constexpr int kHandleWidth = design::kCoarsePointer ? 156 : 116;
-+constexpr int kHandleHeight = design::kCoarsePointer ? 34 : 24;
-+constexpr int kHandleBottomGap = design::kCoarsePointer ? 8 : 6;
++constexpr int kHandleHeight = design::kCoarsePointer ? 25 : 24;
++constexpr int kHandleBottomGap = design::kCoarsePointer ? 6 : 6;
  }  // namespace
  
 +class PluginRoot::FaceplateHandle : public Clickable {
@@ -1141,14 +1259,19 @@ index 9aaa2e6..f3d26d9 100644
 +                highlighted ? theme::kSurfaceRaised.brighter(0.10f) : theme::kSurfaceRaised.withAlpha(0.94f));
 +    paint::border(g, box, radius,
 +                  highlighted ? theme::kWhite.withAlpha(0.45f) : theme::kBorder, 1.0f);
-+    auto row = getLocalBounds().reduced(design::kCoarsePointer ? 16 : 12, 0);
-+    const float iconS = design::kCoarsePointer ? 16.0f : 12.0f;
++    const auto font = Fonts::sans(design::kCoarsePointer ? 19 : 11, true);
++    const float iconS = design::kCoarsePointer ? 18.0f : 12.0f;
++    const float gap = design::kCoarsePointer ? 6.0f : 6.0f;
++    const float textW = Fonts::width(font, "Controls");
++    const float totalW = iconS + gap + textW;
++    const float startX = (box.getWidth() - totalW) * 0.5f;
 +    Icons::draw(g, Icon::ChevronUp,
-+                juce::Rectangle<float>(iconS, iconS).withCentre({row.getX() + iconS * 0.5f, box.getCentreY()}),
++                juce::Rectangle<float>(iconS, iconS).withCentre({startX + iconS * 0.5f, box.getCentreY()}),
 +                highlighted ? theme::kWhite : theme::kMuted);
-+    row.removeFromLeft(static_cast<int>(iconS) + 6);
-+    paint::text(g, "Controls", row, Fonts::sans(design::kCoarsePointer ? 13 : 11, true),
-+                highlighted ? theme::kWhite : theme::kMuted,
++    paint::text(g, "Controls",
++                juce::Rectangle<int>(juce::roundToInt(startX + iconS + gap), 0,
++                                     juce::roundToInt(textW + 6.0f), getHeight()),
++                font, highlighted ? theme::kWhite : theme::kMuted,
 +                juce::Justification::centredLeft);
 +  }
 +};
@@ -1156,16 +1279,12 @@ index 9aaa2e6..f3d26d9 100644
  PluginRoot::PluginRoot(Services& services)
      : services_(services),
        header_(services),
-@@ -52,6 +83,20 @@ PluginRoot::PluginRoot(Services& services)
+@@ -52,6 +88,16 @@ PluginRoot::PluginRoot(Services& services)
    main_.chainScreen().onSelectTone = [this](ChainSide side, const std::string& id) {
      services_.loadFlow.select(side, id);
    };
 +  main_.chainScreen().onDetailOpened = [this] {
-+    if (!faceplatePinned_) {
-+      faceplatePopped_ = true;
-+      syncTakeovers();
-+      resized();
-+    }
++    // Keep floating Controls collapsed when entering a block; user opens it via the handle.
 +  };
 +  main_.chainScreen().onDetailClosed = [this] {
 +    if (!faceplatePinned_ && faceplatePopped_) {
@@ -1177,7 +1296,7 @@ index 9aaa2e6..f3d26d9 100644
    services_.loadFlow.onShowBrowser = [this](bool show) { setBrowserShown(show); };
    // A browse-intent login (a sign-in CTA inside the browser) comes back to
    // the browser.
-@@ -59,9 +104,36 @@ PluginRoot::PluginRoot(Services& services)
+@@ -59,9 +105,36 @@ PluginRoot::PluginRoot(Services& services)
  
    header_.onOpenSettings = [this] { openSettings(); };
  
@@ -1214,7 +1333,15 @@ index 9aaa2e6..f3d26d9 100644
    addChildComponent(hintBar_);
    addChildComponent(banner_);
  
-@@ -207,10 +279,17 @@ void PluginRoot::setStretch(int px) {
+@@ -83,6 +156,7 @@ PluginRoot::PluginRoot(Services& services)
+   connectionProblemChanged();
+   updateNoticeChanged();
+   authFlowChanged();
++  syncTakeovers();
+ }
+ 
+ PluginRoot::~PluginRoot() {
+@@ -207,10 +281,17 @@ void PluginRoot::setStretch(int px) {
    applyDesignSize();
  }
  
@@ -1233,7 +1360,7 @@ index 9aaa2e6..f3d26d9 100644
  }
  
  // Banner choreography
-@@ -320,8 +399,30 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
+@@ -320,8 +401,30 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
    // focus (a text field) has already done so: keep focus when it sits on the
    // pressed component's line of ancestry either way (an editor inside its
    // field, a row inside its popover).
@@ -1265,7 +1392,7 @@ index 9aaa2e6..f3d26d9 100644
    if (focused == nullptr || pressed == nullptr || !root_.isParentOf(focused)) return;
    if (focused == pressed || focused->isParentOf(pressed) || pressed->isParentOf(focused)) return;
    focused->giveAwayKeyboardFocus();
-@@ -330,9 +431,17 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
+@@ -330,9 +433,17 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
  bool PluginRoot::keyPressed(const juce::KeyPress& key) {
    if (key != juce::KeyPress::escapeKey) return false;
    auto* focused = getCurrentlyFocusedComponent();
@@ -1286,7 +1413,7 @@ index 9aaa2e6..f3d26d9 100644
  }
  
  void PluginRoot::bannerShow() {
-@@ -406,10 +515,27 @@ void PluginRoot::setBrowserShown(bool shown) {
+@@ -406,10 +517,27 @@ void PluginRoot::setBrowserShown(bool shown) {
  void PluginRoot::syncTakeovers() {
    const bool tuner = tunerShown(), browser = browserShown(), signIn = signInShown();
    const bool column = browser || signIn;  // something covers the whole column
@@ -1315,7 +1442,7 @@ index 9aaa2e6..f3d26d9 100644
  }
  
  void PluginRoot::closeTunerThen(const std::function<void()>& fn) {
-@@ -469,21 +595,39 @@ void PluginRoot::resized() {
+@@ -469,21 +597,39 @@ void PluginRoot::resized() {
    // plus the stretch); while the window has the strip's space but the
    // banner isn't shown yet, the gap at the bottom is black on black.
    const int slotH = bannerPhase_ == BannerPhase::shown ? AppBanner::kHeight : 0;
@@ -1956,7 +2083,7 @@ index 24177d8..a7ec50e 100644
  }
  
 diff --git a/plugin/ui/views/gallery/GalleryGeometry.h b/plugin/ui/views/gallery/GalleryGeometry.h
-index 8dcc86e..b08a12b 100644
+index 8dcc86e..14ffe83 100644
 --- a/plugin/ui/views/gallery/GalleryGeometry.h
 +++ b/plugin/ui/views/gallery/GalleryGeometry.h
 @@ -5,11 +5,13 @@
@@ -1968,7 +2095,7 @@ index 8dcc86e..b08a12b 100644
  namespace t3k::ui::gallery {
  
 -inline constexpr int kTileSize = 224;
-+inline constexpr int kTileSize = design::kCoarsePointer ? 310 : 224;
++inline constexpr int kTileSize = design::kCoarsePointer ? 290 : 224;
  // Stereo shows two lanes, so its tiles shrink to fit the fixed height.
 -inline constexpr int kStereoTileSize = 160;
 +inline constexpr int kStereoTileSize = design::kCoarsePointer ? 210 : 160;
@@ -1980,7 +2107,7 @@ index 8dcc86e..b08a12b 100644
  // Plus glyph: 48 on mono tiles (224), 40 on stereo (160). Half of that is
  // the radius the routing lines run edge-to-circle against.
 -inline int plusIconSize(int tile) { return tile <= kStereoTileSize ? 40 : 48; }
-+inline int plusIconSize(int tile) { return tile <= 160 ? 40 : (tile >= 300 ? 64 : 48); }
++inline int plusIconSize(int tile) { return tile <= 160 ? 40 : (tile >= 280 ? 58 : 48); }
  
  // Lucide's circle-plus draws its circle at r=10 inside the 24-unit viewBox,
  // so the visible ring sits 2/24 of the rendered size in from the icon's
