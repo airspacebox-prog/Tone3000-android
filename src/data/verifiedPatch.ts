@@ -12,7 +12,7 @@ index 73f425f..49f0332 100644
  
      <!-- mipmap-*/ic_launcher(_round).png are plugin/icon/icon.png (same
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
-index e9fc93a..0f72692 100644
+index e9fc93a..ee683e0 100644
 --- a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
 @@ -5,9 +5,16 @@ import android.content.Intent;
@@ -32,17 +32,10 @@ index e9fc93a..0f72692 100644
  
  import java.io.File;
  import java.io.IOException;
-@@ -80,6 +87,86 @@ public class MainActivity extends JuceActivity
+@@ -80,6 +87,79 @@ public class MainActivity extends JuceActivity
          UsbDirectBridge.ensurePermission (this);
  
          requestNotificationsOnce();
-+        scheduleImmersiveBars();
-+    }
-+
-+    @Override
-+    protected void onResume()
-+    {
-+        super.onResume();
 +        scheduleImmersiveBars();
 +    }
 +
@@ -188,7 +181,7 @@ index 635002f..01b065c 100644
  
  // True when snd-usb-audio is still bound to the AudioControl interface (a
 diff --git a/plugin/src/StandaloneAudioSettings.cpp b/plugin/src/StandaloneAudioSettings.cpp
-index 3303d27..cc6d4fd 100644
+index 3303d27..763e73a 100644
 --- a/plugin/src/StandaloneAudioSettings.cpp
 +++ b/plugin/src/StandaloneAudioSettings.cpp
 @@ -39,6 +39,11 @@ constexpr int kMaxActiveInputChannels = 2;
@@ -207,14 +200,14 @@ index 3303d27..cc6d4fd 100644
                                      ? dm->getCurrentAudioDevice()->getName()
                                      : juce::String("none")));
        applyRememberedOrPreferredSetup();
-+    } else if (auto* h = holder(); h != nullptr && h->settings != nullptr) {
++    } else if (auto* h = holder(); h != nullptr && h->settings.get() != nullptr) {
 +      // Restore the user's last Android driver ("USB Direct" / "Oboe") and
 +      // input/output device names. JUCE loads audioSetup before "USB Direct"
 +      // is registered, so without this Android always fell back to Oboe.
-+      auto* p = h->settings.get();
-+      const auto savedType = p->getValue(kLastDeviceTypeKey).trim();
-+      const auto savedIn = p->getValue(kLastInputDeviceKey);
-+      const auto savedOut = p->getValue(kLastOutputDeviceKey);
++      auto* settingsProps = h->settings.get();
++      const auto savedType = settingsProps->getValue(kLastDeviceTypeKey).trim();
++      const auto savedIn = settingsProps->getValue(kLastInputDeviceKey);
++      const auto savedOut = settingsProps->getValue(kLastOutputDeviceKey);
 +
 +      auto hasDevices = [&](const juce::String& typeName) {
 +        for (auto* type : dm->getAvailableDeviceTypes()) {
@@ -297,13 +290,13 @@ index 3303d27..cc6d4fd 100644
 +    // Persist driver + device names eagerly so Android killing the process
 +    // never drops the user's audio interface selection.
 +    if (auto* dm = deviceManager()) {
-+      if (auto* h = holder(); h != nullptr && h->settings != nullptr) {
-+        auto* p = h->settings.get();
++      if (auto* h = holder(); h != nullptr && h->settings.get() != nullptr) {
++        auto* settingsProps = h->settings.get();
 +        const auto setup = dm->getAudioDeviceSetup();
-+        p->setValue(kLastDeviceTypeKey, dm->getCurrentAudioDeviceType());
-+        p->setValue(kLastInputDeviceKey, setup.inputDeviceName);
-+        p->setValue(kLastOutputDeviceKey, setup.outputDeviceName);
-+        if (auto* pf = dynamic_cast<juce::PropertiesFile*>(p))
++        settingsProps->setValue(kLastDeviceTypeKey, dm->getCurrentAudioDeviceType());
++        settingsProps->setValue(kLastInputDeviceKey, setup.inputDeviceName);
++        settingsProps->setValue(kLastOutputDeviceKey, setup.outputDeviceName);
++        if (auto* pf = dynamic_cast<juce::PropertiesFile*>(settingsProps))
 +          pf->saveIfNeeded();
 +        h->saveAudioDeviceState();
 +      }
