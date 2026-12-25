@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v4.13（螢幕常亮不休眠＋v4.12 完整修正）：已從 takiviko/tone3000-plugin (android-port) 修改 46 個檔案產出真實 git diff（完整保留 v3–v4.12 所有功能與修復—效果器鏈單聲道方塊 290×290px、點進方塊不自動彈出 Controls、^ Controls 25px 高・19px 字體且空鏈顯示、修正 Razer Edge 底部 1px 細白線、記住 Audio Interface 設定；新增 FLAG_KEEP_SCREEN_ON 維持 App 開啟期間螢幕常亮不自動變暗休眠，切到背景自動釋放）。已通過 git apply --reverse --check。'
+                    ? 'Patch v4.14（USB Direct 深度優化＋v4.13 完整修正）：已從 takiviko/tone3000-plugin (android-port) 修改/新增 47 個檔案產出真實 git diff（完整保留 v3–v4.13 所有功能與 UI/裝置修正；新增 Android Big/Prime 大核 CPU Affinity 與 FIFO/高優先權排程、timer_slack=1 減少喚醒抖動、RtWorkerPool 大核綁定、t3k_usb_audio Debug 開啟 -O3 編譯、Capture Ring 預填緩衝消除起步/定包 underrun、prepareToPlay 後重建 URB 避免過期斷音、RT 熱路徑零 heap 配置與 O(1) 聲道映射、開放 48 samples (1.0 ms) 緩衝選項與即時效能診斷 cpu/sched/cb）。已通過 git apply --reverse --check 與 g++ 編譯檢查。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
