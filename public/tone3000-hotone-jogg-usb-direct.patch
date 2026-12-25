@@ -572,10 +572,49 @@ index d433733..f8e3116 100644
  
  #endif  // JUCE_ANDROID
 diff --git a/plugin/ui/NativeEditor.cpp b/plugin/ui/NativeEditor.cpp
-index fd0d1ee..3babd10 100644
+index fd0d1ee..bf4713e 100644
 --- a/plugin/ui/NativeEditor.cpp
 +++ b/plugin/ui/NativeEditor.cpp
-@@ -265,9 +265,13 @@ void NativeEditor::parentHierarchyChanged() {
+@@ -166,7 +166,12 @@ void NativeEditor::setExtraContentHeight(int total, int persistent) {
+ 
+   // A taller box keeps the current scale until the (possibly async or
+   // refused) host resize lands, or the grace period ends.
++#if !(JUCE_IOS || JUCE_ANDROID)
+   shrinkAllowedAtMs_ = grew ? juce::Time::currentTimeMillis() + kShrinkGraceMs : 0;
++#else
++  juce::ignoreUnused(grew);
++  shrinkAllowedAtMs_ = 0;
++#endif
+ #if JUCE_IOS || JUCE_ANDROID
+   // The window is the screen; it cannot grow. The column gives up the
+   // strip's height from its stretch, or the box shrinks to fit.
+@@ -200,12 +205,22 @@ void NativeEditor::fitRoot() {
+   } else {
+     stopTimer();
+   }
++  int rootW = design::kWidth;
++#if JUCE_IOS || JUCE_ANDROID
++  // On ultrawide phones (e.g. 19.3:9 / 20:9), widen the design box to fill
++  // the full screen width instead of leaving black side bars.
++  if (fit.stretch == 0 && fit.scale > 0.0 && getWidth() > 0 && getHeight() > 0) {
++    const int fullW = static_cast<int>(std::floor(getWidth() / fit.scale));
++    rootW = juce::jmax(design::kWidth, fullW);
++  }
++#endif
++  root_.setDesignWidth(rootW);
+   root_.setStretch(fit.stretch);
+   root_.setTransform(juce::AffineTransform::scale(static_cast<float>(fit.scale)));
+   services_.zoom.set(fit.scale);
+-  // Top-anchored, horizontally centred: the stretch fills the height, and a
+-  // letterboxed box leaves its black at the sides and the bottom.
+-  root_.setTopLeftPosition(juce::roundToInt((getWidth() - design::kWidth * fit.scale) / 2), 0);
++  // Top-anchored, horizontally centred: fills the full screen width on
++  // ultrawide mobile and preserves desktop letterboxing behaviour.
++  root_.setTopLeftPosition(juce::roundToInt((getWidth() - rootW * fit.scale) / 2), 0);
+ }
+ 
+ void NativeEditor::paint(juce::Graphics& g) { g.fillAll(juce::Colours::black); }
+@@ -265,9 +280,13 @@ void NativeEditor::parentHierarchyChanged() {
    // constructor's design-size guess would stick. The displays aren't known
    // at construction time but are once we're parented; the window's own
    // bounds aren't reliable yet (they can still be a placeholder).
@@ -848,7 +887,7 @@ index 6de45f1..3dea777 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/PluginRoot.cpp b/plugin/ui/views/PluginRoot.cpp
-index 9aaa2e6..2b61087 100644
+index 9aaa2e6..f4ddd42 100644
 --- a/plugin/ui/views/PluginRoot.cpp
 +++ b/plugin/ui/views/PluginRoot.cpp
 @@ -3,15 +3,44 @@
@@ -954,7 +993,26 @@ index 9aaa2e6..2b61087 100644
    addChildComponent(hintBar_);
    addChildComponent(banner_);
  
-@@ -320,8 +390,30 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
+@@ -207,10 +277,17 @@ void PluginRoot::setStretch(int px) {
+   applyDesignSize();
+ }
+ 
++void PluginRoot::setDesignWidth(int px) {
++  px = juce::jmax(design::kWidth, px);
++  if (px == designWidth_) return;
++  designWidth_ = px;
++  applyDesignSize();
++}
++
+ void PluginRoot::applyDesignSize() {
+   const int hintExtra = hintsVisible_ ? design::kHintHeight : 0;
+   const int bannerExtra = bannerPhase_ != BannerPhase::hidden ? AppBanner::kHeight : 0;
+-  setSize(design::kWidth, design::kHeight + stretch_ + bannerExtra + hintExtra);
++  setSize(designWidth_, design::kHeight + stretch_ + bannerExtra + hintExtra);
+ }
+ 
+ // Banner choreography
+@@ -320,8 +397,30 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
    // focus (a text field) has already done so: keep focus when it sits on the
    // pressed component's line of ancestry either way (an editor inside its
    // field, a row inside its popover).
@@ -986,7 +1044,7 @@ index 9aaa2e6..2b61087 100644
    if (focused == nullptr || pressed == nullptr || !root_.isParentOf(focused)) return;
    if (focused == pressed || focused->isParentOf(pressed) || pressed->isParentOf(focused)) return;
    focused->giveAwayKeyboardFocus();
-@@ -330,9 +422,17 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
+@@ -330,9 +429,17 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
  bool PluginRoot::keyPressed(const juce::KeyPress& key) {
    if (key != juce::KeyPress::escapeKey) return false;
    auto* focused = getCurrentlyFocusedComponent();
@@ -1007,7 +1065,7 @@ index 9aaa2e6..2b61087 100644
  }
  
  void PluginRoot::bannerShow() {
-@@ -406,10 +506,27 @@ void PluginRoot::setBrowserShown(bool shown) {
+@@ -406,10 +513,27 @@ void PluginRoot::setBrowserShown(bool shown) {
  void PluginRoot::syncTakeovers() {
    const bool tuner = tunerShown(), browser = browserShown(), signIn = signInShown();
    const bool column = browser || signIn;  // something covers the whole column
@@ -1036,7 +1094,17 @@ index 9aaa2e6..2b61087 100644
  }
  
  void PluginRoot::closeTunerThen(const std::function<void()>& fn) {
-@@ -477,13 +594,31 @@ void PluginRoot::resized() {
+@@ -469,21 +593,39 @@ void PluginRoot::resized() {
+   // plus the stretch); while the window has the strip's space but the
+   // banner isn't shown yet, the gap at the bottom is black on black.
+   const int slotH = bannerPhase_ == BannerPhase::shown ? AppBanner::kHeight : 0;
+-  banner_.setBounds(0, 0, design::kWidth, AppBanner::kHeight);
++  banner_.setBounds(0, 0, designWidth_, AppBanner::kHeight);
+   const int hintH = hintsVisible_ ? design::kHintHeight : 0;
+   const int coreH = design::kHeight + stretch_;
+-  auto column = juce::Rectangle<int>(0, slotH, design::kWidth, coreH + hintH);
++  auto column = juce::Rectangle<int>(0, slotH, designWidth_, coreH + hintH);
+   if (hintsVisible_) hintBar_.setBounds(column.removeFromBottom(hintH));
    header_.setBounds(column.removeFromTop(PluginHeader::kHeight));
    if (browser_) browser_->setBounds(column);  // the rest, faceplate included
    if (signIn_) signIn_->setBounds(column);
@@ -1072,10 +1140,19 @@ index 9aaa2e6..2b61087 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/PluginRoot.h b/plugin/ui/views/PluginRoot.h
-index cef96e9..d9fc0be 100644
+index cef96e9..ed55407 100644
 --- a/plugin/ui/views/PluginRoot.h
 +++ b/plugin/ui/views/PluginRoot.h
-@@ -168,6 +168,10 @@ private:
+@@ -85,6 +85,8 @@ public:
+   // header). The shell sets it from the window it has; 0 is the design.
+   void setStretch(int px);
+   int stretch() const { return stretch_; }
++  void setDesignWidth(int px);
++  int designWidth() const { return designWidth_; }
+ 
+   Services& services() { return services_; }
+   juce::Component& overlayLayer() override { return overlay_; }
+@@ -168,6 +170,10 @@ private:
    std::unique_ptr<TunerView> tuner_;
    std::unique_ptr<SettingsScreen> settings_;
    Faceplate faceplate_;
@@ -1086,6 +1163,14 @@ index cef96e9..d9fc0be 100644
    AppBanner banner_;
    juce::Component overlay_;
    ToastView toast_;
+@@ -177,6 +183,7 @@ private:
+   PointerTracker pointerTracker_;
+   bool hintsVisible_ = true;
+   int stretch_ = 0;
++  int designWidth_ = design::kWidth;
+ 
+   BannerPhase bannerPhase_ = BannerPhase::hidden;
+   DelayedCall bannerWait_;
 diff --git a/plugin/ui/views/settings/SystemSettingsPage.cpp b/plugin/ui/views/settings/SystemSettingsPage.cpp
 index bbd3b61..5db2caa 100644
 --- a/plugin/ui/views/settings/SystemSettingsPage.cpp

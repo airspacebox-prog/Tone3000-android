@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v4.6（v4.5 閃退修正）：已從 takiviko/tone3000-plugin (android-port) 修改 25 個檔案產出真實 git diff（完整保留 v3 Hotone Jogg USB Direct / EMSGSIZE 修復與 v4 可隱藏／固定底部調整欄；移除會與 JUCE 9 initEdgeToEdge() 衝突的 styles.xml 主題覆寫與 onCreate 同步視窗設定，改為在 decor.post() 中安全隱藏系統列並保留 try/catch 防護，搭配 display->logicalBounds 滿版尺寸與觸控裝置預設隱藏 HintBar 釋出 36px 空間）。已通過 git apply --reverse --check。'
+                    ? 'Patch v4.7（真寬螢幕滿版）：已從 takiviko/tone3000-plugin (android-port) 修改 25 個檔案產出真實 git diff（完整保留 v3 Hotone Jogg USB Direct / EMSGSIZE 修復、v4 可隱藏／固定底部調整欄與 v4.6 不閃退沉浸式全螢幕＋預設隱藏 HintBar；新增 PluginRoot::setDesignWidth 動態寬度，讓 S23 Ultra 等超寬螢幕手機橫向撐滿整片螢幕、消除左右黑邊，頂部列／橫幅／底部調整欄與訊號鏈自動鋪滿，第 4 個效果方塊不再被裁切；桌面與 4:3 平板維持不變）。已通過 git apply --reverse --check。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
