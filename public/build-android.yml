@@ -63,8 +63,21 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           echo "sdk.dir=$SDK_DIR" > t3k-src/android/local.properties
 
+      - name: Configure TONE3000 publishable key (from GitHub Secret)
+        env:
+          T3K_PUBLISHABLE_KEY: ${{ secrets.T3K_PUBLISHABLE_KEY }}
+        run: |
+          if [ -z "$T3K_PUBLISHABLE_KEY" ]; then
+            echo "::warning::T3K_PUBLISHABLE_KEY secret is not set. Online login/tone browsing will be disabled in this APK."
+          else
+            printf 'T3K_PUBLISHABLE_KEY=%s\n' "$T3K_PUBLISHABLE_KEY" > t3k-src/.env
+            echo "Wrote T3K_PUBLISHABLE_KEY to t3k-src/.env."
+          fi
+
       - name: Build Debug APK (DSP compiled at -O3)
         working-directory: t3k-src/android
+        env:
+          T3K_PUBLISHABLE_KEY: ${{ secrets.T3K_PUBLISHABLE_KEY }}
         run: |
           chmod +x ./gradlew
           ./gradlew :app:assembleDebug --no-daemon
