@@ -515,6 +515,454 @@ index 229958e..5b69c6c 100644
    bool hasControlPanel = false;
    bool hearYourself = true;
    bool feedbackRisk = false;
+diff --git a/plugin/ui/services/UiPrefs.h b/plugin/ui/services/UiPrefs.h
+index fe122c6..307ecec 100644
+--- a/plugin/ui/services/UiPrefs.h
++++ b/plugin/ui/services/UiPrefs.h
+@@ -61,6 +61,8 @@ public:
+   // Faceplate effect groups (view only; a powered effect shows regardless).
+   static constexpr const char* kShowGateControl = "t3k.showGateControl";
+   static constexpr const char* kShowPitchControl = "t3k.showPitchControl";
++  // Bottom faceplate pin state (false = auto-hide floating drawer on touch).
++  static constexpr const char* kFaceplatePinned = "t3k.faceplatePinned";
+   static constexpr const char* kShowPresetPcNumbers = "t3k.showPresetPcNumbers";
+   static constexpr const char* kTokens = "t3k_tokens";
+   static constexpr const char* kCachedUser = "t3k.cachedUser";
+diff --git a/plugin/ui/views/ChainScreen.cpp b/plugin/ui/views/ChainScreen.cpp
+index 1442162..40df26d 100644
+--- a/plugin/ui/views/ChainScreen.cpp
++++ b/plugin/ui/views/ChainScreen.cpp
+@@ -45,6 +45,7 @@ void ChainScreen::openDetail(const std::string& blockId) {
+   addAndMakeVisible(*detail_);
+   gallery_.setVisible(false);
+   resized();
++  if (onDetailOpened) onDetailOpened();
+ }
+ 
+ void ChainScreen::closeDetail() {
+@@ -53,6 +54,7 @@ void ChainScreen::closeDetail() {
+   detail_.reset();
+   gallery_.setVisible(true);
+   resized();
++  if (onDetailClosed) onDetailClosed();
+ }
+ 
+ void ChainScreen::returnToGallery() {
+diff --git a/plugin/ui/views/ChainScreen.h b/plugin/ui/views/ChainScreen.h
+index 07ab0f5..04d366f 100644
+--- a/plugin/ui/views/ChainScreen.h
++++ b/plugin/ui/views/ChainScreen.h
+@@ -25,6 +25,11 @@ public:
+ 
+   // Launch the Select flow (add at an insert slot, or swap a tone block).
+   std::function<void(ChainSide side, const std::string& targetBlockId)> onSelectTone;
++  // Fired when a loaded block's detail view opens or closes (used to auto-show
++  // / tuck the floating faceplate when unpinned).
++  std::function<void()> onDetailOpened;
++  std::function<void()> onDetailClosed;
++  bool detailOpen() const { return detail_ != nullptr; }
+ 
+   // Preset load / reset: close the detail view and rewind the gallery.
+   void returnToGallery();
+diff --git a/plugin/ui/views/Faceplate.cpp b/plugin/ui/views/Faceplate.cpp
+index 6bc35db..78180eb 100644
+--- a/plugin/ui/views/Faceplate.cpp
++++ b/plugin/ui/views/Faceplate.cpp
+@@ -97,6 +97,54 @@ constexpr ModeOption kStereoChainsOption{InputMode::stereo, "Stereo", help::Key:
+ // Mono row is hidden and a Dual Mono selection shows as Stereo (that's what
+ // it does there). While a chain branch is active the chain has a single mono
+ // source, so the stereo feeds are unavailable (native enforces the same).
++class Faceplate::PinButton : public Clickable {
++public:
++  PinButton() : Clickable("Pin controls") {
++    setMouseCursor(juce::MouseCursor::PointingHandCursor);
++  }
++  void setPinned(bool pinned) {
++    if (pinned_ == pinned) return;
++    pinned_ = pinned;
++    repaint();
++  }
++  void paintButton(juce::Graphics& g, bool highlighted, bool) override {
++    const auto box = getLocalBounds().toFloat();
++    if (pinned_ || highlighted)
++      paint::fill(g, box, 5.0f, pinned_ ? theme::kHighlight : theme::kHighlight.withAlpha(0.10f));
++    const auto colour = pinned_ ? theme::kWhite : theme::kMuted;
++    const auto c = box.getCentre();
++    juce::Path pin;
++    // Minimal push-pin glyph centred in the button.
++    pin.startNewSubPath(c.x - 3.5f, c.y - 4.5f);
++    pin.lineTo(c.x + 3.5f, c.y - 4.5f);
++    pin.lineTo(c.x + 2.2f, c.y - 0.5f);
++    pin.lineTo(c.x + 4.5f, c.y + 1.5f);
++    pin.lineTo(c.x - 4.5f, c.y + 1.5f);
++    pin.lineTo(c.x - 2.2f, c.y - 0.5f);
++    pin.closeSubPath();
++    pin.startNewSubPath(c.x, c.y + 1.5f);
++    pin.lineTo(c.x, c.y + 5.5f);
++    g.setColour(colour);
++    g.strokePath(pin, juce::PathStrokeType(1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
++  }
++
++private:
++  bool pinned_ = true;
++};
++
++class Faceplate::HideButton : public Clickable {
++public:
++  HideButton() : Clickable("Hide controls") {
++    setMouseCursor(juce::MouseCursor::PointingHandCursor);
++  }
++  void paintButton(juce::Graphics& g, bool highlighted, bool) override {
++    const auto box = getLocalBounds().toFloat();
++    if (highlighted) paint::fill(g, box, 5.0f, theme::kHighlight.withAlpha(0.12f));
++    Icons::draw(g, Icon::ChevronDown, juce::Rectangle<float>(13, 13).withCentre(box.getCentre()),
++                highlighted ? theme::kWhite : theme::kMuted);
++  }
++};
++
+ class Faceplate::InputModeButton : public Clickable {
+ public:
+   explicit InputModeButton(Services& services) : Clickable("Input Mode"), services_(services) {
+@@ -268,6 +316,18 @@ Faceplate::Faceplate(Services& services)
+   addChildComponent(balance_);
+   addAndMakeVisible(output_);
+ 
++  pinButton_ = std::make_unique<PinButton>();
++  pinButton_->onClick = [this] {
++    if (onTogglePin) onTogglePin();
++  };
++  addAndMakeVisible(*pinButton_);
++
++  hideButton_ = std::make_unique<HideButton>();
++  hideButton_->onClick = [this] {
++    if (onCollapse) onCollapse();
++  };
++  addAndMakeVisible(*hideButton_);
++
+   for (auto* p : {&spreadEnabled_, &gateEnabled_, &pitchEnabled_}) p->onChange = [this] { syncFlags(); };
+   services_.prefs.addListener(this);
+   services_.chain.addListener(this);
+@@ -338,9 +398,26 @@ void Faceplate::syncFlags() {
+   balance_.setVisible(balanceActive);
+ }
+ 
++void Faceplate::setPinned(bool pinned) {
++  pinned_ = pinned;
++  if (pinButton_ != nullptr) pinButton_->setPinned(pinned);
++  repaint();
++}
++
++void Faceplate::setControlsVisible(bool show) {
++  if (pinButton_ != nullptr) pinButton_->setVisible(show);
++  if (hideButton_ != nullptr) hideButton_->setVisible(show);
++}
++
+ void Faceplate::paint(juce::Graphics& g) {
+   g.fillAll(theme::kSurfaceRaised);
+-  paint::hairlineH(g, 0, static_cast<float>(getWidth()), 0, theme::kBorder);
++  paint::hairlineH(g, 0, static_cast<float>(getWidth()), 0,
++                   pinned_ ? theme::kBorder : theme::kWhite.withAlpha(0.24f));
++  if (!pinned_) {
++    // Subtle pill handle indicator when floating over the signal chain.
++    paint::fill(g, juce::Rectangle<float>(36.0f, 3.0f).withCentre({getWidth() * 0.5f, 6.0f}),
++                1.5f, theme::kMuted.withAlpha(0.45f));
++  }
+ }
+ 
+ void Faceplate::resized() {
+@@ -404,6 +481,12 @@ void Faceplate::resized() {
+   autoBalance_.setTopLeftPosition(at(x), chromeY);
+   balance_.setTopLeftPosition(at(x) + box + kGroupGap, knobY(secondary));
+   output_.setTopLeftPosition(at(x) + box + kGroupGap + secondary + kGroupGap, knobY(primary));
++
++  constexpr int kCtrlW = 24, kCtrlH = 20, kCtrlGap = 4;
++  if (hideButton_ != nullptr)
++    hideButton_->setBounds(getWidth() - kCtrlW - 8, 4, kCtrlW, kCtrlH);
++  if (pinButton_ != nullptr)
++    pinButton_->setBounds(getWidth() - kCtrlW * 2 - kCtrlGap - 8, 4, kCtrlW, kCtrlH);
+ }
+ 
+ }  // namespace t3k::ui
+diff --git a/plugin/ui/views/Faceplate.h b/plugin/ui/views/Faceplate.h
+index 6de45f1..3dea777 100644
+--- a/plugin/ui/views/Faceplate.h
++++ b/plugin/ui/views/Faceplate.h
+@@ -19,6 +19,7 @@
+ 
+ #include <juce_gui_basics/juce_gui_basics.h>
+ 
++#include <functional>
+ #include <memory>
+ 
+ #include "GateGroup.h"
+@@ -42,11 +43,18 @@ public:
+   explicit Faceplate(Services& services);
+   ~Faceplate() override;
+ 
++  void setPinned(bool pinned);
++  void setControlsVisible(bool show);
++  std::function<void()> onTogglePin;
++  std::function<void()> onCollapse;
++
+   void paint(juce::Graphics& g) override;
+   void resized() override;
+ 
+ private:
+   class InputModeButton;
++  class PinButton;
++  class HideButton;
+ 
+   void chainChanged(const ChainState&) override { syncFlags(); }
+   void autoMeasureChanged() override;
+@@ -81,6 +89,9 @@ private:
+ 
+   // Mono-mode spread makes the balance trim audible on a stereo rig.
+   ParamBinding spreadEnabled_;
++  std::unique_ptr<PinButton> pinButton_;
++  std::unique_ptr<HideButton> hideButton_;
++  bool pinned_ = true;
+ };
+ 
+ }  // namespace t3k::ui
+diff --git a/plugin/ui/views/PluginRoot.cpp b/plugin/ui/views/PluginRoot.cpp
+index 9aaa2e6..2b61087 100644
+--- a/plugin/ui/views/PluginRoot.cpp
++++ b/plugin/ui/views/PluginRoot.cpp
+@@ -3,15 +3,44 @@
+ #include "core/Design.h"
+ #include "core/Help.h"
+ #include "core/NoDefaultFocus.h"
++#include "core/Fonts.h"
++#include "core/Icons.h"
++#include "core/Paint.h"
+ #include "core/Theme.h"
++#include "widgets/Clickable.h"
+ 
+ namespace t3k::ui {
+ 
+ namespace {
+ // Faceplate.tsx PLATE_HEIGHT; the toast floats 24px above it.
+ constexpr int kToastGap = 24;
++constexpr int kHandleWidth = 116;
++constexpr int kHandleHeight = 24;
++constexpr int kHandleBottomGap = 6;
+ }  // namespace
+ 
++class PluginRoot::FaceplateHandle : public Clickable {
++public:
++  FaceplateHandle() : Clickable("Show controls") {
++    setMouseCursor(juce::MouseCursor::PointingHandCursor);
++  }
++  void paintButton(juce::Graphics& g, bool highlighted, bool) override {
++    const auto box = getLocalBounds().toFloat();
++    paint::fill(g, box, 12.0f,
++                highlighted ? theme::kSurfaceRaised.brighter(0.10f) : theme::kSurfaceRaised.withAlpha(0.94f));
++    paint::border(g, box, 12.0f,
++                  highlighted ? theme::kWhite.withAlpha(0.45f) : theme::kBorder, 1.0f);
++    auto row = getLocalBounds().reduced(12, 0);
++    Icons::draw(g, Icon::ChevronUp,
++                juce::Rectangle<float>(12.0f, 12.0f).withCentre({row.getX() + 6.0f, box.getCentreY()}),
++                highlighted ? theme::kWhite : theme::kMuted);
++    row.removeFromLeft(16);
++    paint::text(g, "Controls", row, Fonts::sans(11, true),
++                highlighted ? theme::kWhite : theme::kMuted,
++                juce::Justification::centredLeft);
++  }
++};
++
+ PluginRoot::PluginRoot(Services& services)
+     : services_(services),
+       header_(services),
+@@ -52,6 +81,20 @@ PluginRoot::PluginRoot(Services& services)
+   main_.chainScreen().onSelectTone = [this](ChainSide side, const std::string& id) {
+     services_.loadFlow.select(side, id);
+   };
++  main_.chainScreen().onDetailOpened = [this] {
++    if (!faceplatePinned_) {
++      faceplatePopped_ = true;
++      syncTakeovers();
++      resized();
++    }
++  };
++  main_.chainScreen().onDetailClosed = [this] {
++    if (!faceplatePinned_ && faceplatePopped_) {
++      faceplatePopped_ = false;
++      syncTakeovers();
++      resized();
++    }
++  };
+   services_.loadFlow.onShowBrowser = [this](bool show) { setBrowserShown(show); };
+   // A browse-intent login (a sign-in CTA inside the browser) comes back to
+   // the browser.
+@@ -59,9 +102,36 @@ PluginRoot::PluginRoot(Services& services)
+ 
+   header_.onOpenSettings = [this] { openSettings(); };
+ 
++  faceplatePinned_ = services_.prefs.getBool(UiPrefs::kFaceplatePinned, !design::kCoarsePointer);
++  faceplate_.setPinned(faceplatePinned_);
++  faceplate_.onTogglePin = [this] {
++    faceplatePinned_ = !faceplatePinned_;
++    services_.prefs.setBool(UiPrefs::kFaceplatePinned, faceplatePinned_);
++    faceplate_.setPinned(faceplatePinned_);
++    faceplatePopped_ = faceplatePinned_;
++    syncTakeovers();
++    resized();
++  };
++  faceplate_.onCollapse = [this] {
++    faceplatePinned_ = false;
++    faceplatePopped_ = false;
++    services_.prefs.setBool(UiPrefs::kFaceplatePinned, false);
++    faceplate_.setPinned(false);
++    syncTakeovers();
++    resized();
++  };
++
++  faceplateHandle_ = std::make_unique<FaceplateHandle>();
++  faceplateHandle_->onClick = [this] {
++    faceplatePopped_ = true;
++    syncTakeovers();
++    resized();
++  };
++
+   addAndMakeVisible(header_);
+   addAndMakeVisible(main_);
+   addAndMakeVisible(faceplate_);
++  addChildComponent(*faceplateHandle_);
+   addChildComponent(hintBar_);
+   addChildComponent(banner_);
+ 
+@@ -320,8 +390,30 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
+   // focus (a text field) has already done so: keep focus when it sits on the
+   // pressed component's line of ancestry either way (an editor inside its
+   // field, a row inside its popover).
+-  auto* focused = juce::Component::getCurrentlyFocusedComponent();
+   auto* pressed = e.eventComponent;
++  if (pressed != nullptr && !root_.faceplatePinned_ && root_.faceplatePopped_ &&
++      !root_.tunerShown() && !root_.browserShown() && !root_.signInShown() &&
++      root_.settings_ == nullptr) {
++    const bool inFaceplate =
++        pressed == &root_.faceplate_ || root_.faceplate_.isParentOf(pressed);
++    const bool inHandle = root_.faceplateHandle_ != nullptr &&
++                          (pressed == root_.faceplateHandle_.get() ||
++                           root_.faceplateHandle_->isParentOf(pressed));
++    const bool inOverlay =
++        pressed == &root_.overlay_ || root_.overlay_.isParentOf(pressed);
++    const bool inHeader =
++        pressed == &root_.header_ || root_.header_.isParentOf(pressed);
++    const bool inGallery =
++        pressed == &root_.main_.chainScreen().gallery() ||
++        root_.main_.chainScreen().gallery().isParentOf(pressed);
++    if (!inFaceplate && !inHandle && !inOverlay && !inHeader && !inGallery) {
++      root_.faceplatePopped_ = false;
++      root_.syncTakeovers();
++      root_.resized();
++    }
++  }
++
++  auto* focused = juce::Component::getCurrentlyFocusedComponent();
+   if (focused == nullptr || pressed == nullptr || !root_.isParentOf(focused)) return;
+   if (focused == pressed || focused->isParentOf(pressed) || pressed->isParentOf(focused)) return;
+   focused->giveAwayKeyboardFocus();
+@@ -330,9 +422,17 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
+ bool PluginRoot::keyPressed(const juce::KeyPress& key) {
+   if (key != juce::KeyPress::escapeKey) return false;
+   auto* focused = getCurrentlyFocusedComponent();
+-  if (focused == nullptr || !isParentOf(focused)) return false;
+-  focused->giveAwayKeyboardFocus();
+-  return true;
++  if (focused != nullptr && isParentOf(focused)) {
++    focused->giveAwayKeyboardFocus();
++    return true;
++  }
++  if (!faceplatePinned_ && faceplatePopped_ && !tunerShown() && !browserShown() && !signInShown()) {
++    faceplatePopped_ = false;
++    syncTakeovers();
++    resized();
++    return true;
++  }
++  return false;
+ }
+ 
+ void PluginRoot::bannerShow() {
+@@ -406,10 +506,27 @@ void PluginRoot::setBrowserShown(bool shown) {
+ void PluginRoot::syncTakeovers() {
+   const bool tuner = tunerShown(), browser = browserShown(), signIn = signInShown();
+   const bool column = browser || signIn;  // something covers the whole column
++  const bool showPlate = tuner || (!column && (faceplatePinned_ || faceplatePopped_));
+   main_.setVisible(!tuner && !column);
+-  faceplate_.setVisible(tuner || !column);
++  faceplate_.setVisible(showPlate);
++  faceplate_.setControlsVisible(!tuner && !column);
++  if (faceplateHandle_ != nullptr) {
++    faceplateHandle_->setVisible(!tuner && !column && !showPlate);
++  }
+   if (browser_) browser_->setVisible(!tuner && !signIn);
+   if (signIn_) signIn_->setVisible(!tuner);
++  if (showPlate && !tuner && !column) {
++    if (settings_ != nullptr)
++      faceplate_.toBehind(settings_.get());
++    else
++      faceplate_.toBehind(&overlay_);
++  }
++  if (faceplateHandle_ != nullptr && faceplateHandle_->isVisible()) {
++    if (settings_ != nullptr)
++      faceplateHandle_->toBehind(settings_.get());
++    else
++      faceplateHandle_->toBehind(&overlay_);
++  }
+ }
+ 
+ void PluginRoot::closeTunerThen(const std::function<void()>& fn) {
+@@ -477,13 +594,31 @@ void PluginRoot::resized() {
+   header_.setBounds(column.removeFromTop(PluginHeader::kHeight));
+   if (browser_) browser_->setBounds(column);  // the rest, faceplate included
+   if (signIn_) signIn_->setBounds(column);
+-  faceplate_.setBounds(column.removeFromBottom(Faceplate::kHeight));
++  const bool tuner = tunerShown();
++  const bool columnTakeover = browserShown() || signInShown();
++  const bool showPlate = tuner || (!columnTakeover && (faceplatePinned_ || faceplatePopped_));
++  const bool dockedPlate = tuner || (faceplatePinned_ && !columnTakeover);
++
++  if (dockedPlate) {
++    faceplate_.setBounds(column.removeFromBottom(Faceplate::kHeight));
++  } else if (showPlate) {
++    // Floating drawer: keep main_ full height so opening/closing never jumps.
++    faceplate_.setBounds(column.getX(), column.getBottom() - Faceplate::kHeight,
++                         column.getWidth(), Faceplate::kHeight);
++  }
+   main_.setBounds(column);
+   if (tuner_) tuner_->setBounds(column);
++  if (faceplateHandle_ != nullptr) {
++    faceplateHandle_->setBounds(column.getCentreX() - kHandleWidth / 2,
++                                column.getBottom() - kHandleHeight - kHandleBottomGap,
++                                kHandleWidth, kHandleHeight);
++  }
+ 
+-  // The toast floats above the faceplate, measured from the overlay's bottom.
++  // The toast floats above whichever bottom control is visible.
+   const int belowColumn = getHeight() - (slotH + coreH + hintH);
+-  toast_.setBottomOffset(belowColumn + design::kPlateHeight + hintH + kToastGap);
++  const int bottomReserve =
++      showPlate ? design::kPlateHeight : (kHandleHeight + kHandleBottomGap);
++  toast_.setBottomOffset(belowColumn + bottomReserve + hintH + kToastGap);
+ }
+ 
+ }  // namespace t3k::ui
+diff --git a/plugin/ui/views/PluginRoot.h b/plugin/ui/views/PluginRoot.h
+index cef96e9..d9fc0be 100644
+--- a/plugin/ui/views/PluginRoot.h
++++ b/plugin/ui/views/PluginRoot.h
+@@ -168,6 +168,10 @@ private:
+   std::unique_ptr<TunerView> tuner_;
+   std::unique_ptr<SettingsScreen> settings_;
+   Faceplate faceplate_;
++  class FaceplateHandle;
++  std::unique_ptr<FaceplateHandle> faceplateHandle_;
++  bool faceplatePinned_ = true;
++  bool faceplatePopped_ = false;
+   AppBanner banner_;
+   juce::Component overlay_;
+   ToastView toast_;
 diff --git a/plugin/ui/views/settings/SystemSettingsPage.cpp b/plugin/ui/views/settings/SystemSettingsPage.cpp
 index bbd3b61..5db2caa 100644
 --- a/plugin/ui/views/settings/SystemSettingsPage.cpp
