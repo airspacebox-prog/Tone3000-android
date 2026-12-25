@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v4.8（觸控操作放大＋Preset 搜尋防彈鍵盤）：已從 takiviko/tone3000-plugin (android-port) 修改 32 個檔案產出真實 git diff（完整保留 v3 Hotone Jogg USB Direct / EMSGSIZE 修復、v4 可隱藏／固定底部調整欄、v4.6 不閃退全螢幕＋預設隱藏 HintBar 與 v4.7 寬螢幕滿版；新增觸控版放大按鈕與字級—效果方塊電源／替換／刪除 32×32、頂部列 Undo/Redo/Tuner/Preset 按鈕、Preset 清單列高 42、底部 ^ Controls 標籤 156×34 與調整欄 Pin/Hide 36×24；並將 Preset 清單改為預設顯示標題＋放大鏡按鈕，避免一開啟就自動彈出手機鍵盤）。已通過 git apply --reverse --check。'
+                    ? 'Patch v4.10（效果器鏈方塊 1.5×＋Block 設定上下列 1.4×）：已從 takiviko/tone3000-plugin (android-port) 修改 45 個檔案產出真實 git diff（完整保留 v3 Hotone Jogg USB Direct / EMSGSIZE 修復、v4 可隱藏／固定底部調整欄、v4.6 不閃退全螢幕＋預設隱藏 HintBar、v4.7 寬螢幕滿版、v4.8 Preset 放大鏡搜尋防彈鍵盤與 v4.9 五項觸控放大；新增觸控版效果器鏈方塊放大至 1.5×（單聲道 336×336、固定底部調整欄時自動縮放不裁切，＋號圖示同步放大至 64px），以及 Block 設定頁頂部列 1.4×（63px 高，電源／校準／資訊／分享／切換／刪除 36×36・圖示 20px、EQ/PRE/LITE/FULL 28px 高・字級 17px、EQ Sliders/Curve 圖示 22px）與底部列 1.4×（ModelSelect 50px 高・文字 20px・計數 18px・箭頭 28px・清單列高 56px，In/Mix/Out 旋鈕與標籤整體放大 1.4×））。已通過 git apply --reverse --check。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
