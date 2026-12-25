@@ -1,4 +1,4 @@
-// Auto-generated from public/tone3000-hotone-jogg-usb-direct.patch (Patch v4.10)
+// Auto-generated from public/tone3000-hotone-jogg-usb-direct.patch (Patch v4.11)
 export const VERIFIED_HOTONE_PATCH = `diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
 index 73f425f..49f0332 100644
 --- a/android/app/src/main/AndroidManifest.xml
@@ -1663,17 +1663,18 @@ index 8faeb64..b5a1b2e 100644
    std::unique_ptr<BrowsePanel> browsePanel_;
  };
 diff --git a/plugin/ui/views/block/BlockCard.cpp b/plugin/ui/views/block/BlockCard.cpp
-index e3a0261..eee4539 100644
+index e3a0261..d86ad69 100644
 --- a/plugin/ui/views/block/BlockCard.cpp
 +++ b/plugin/ui/views/block/BlockCard.cpp
-@@ -13,7 +13,14 @@
+@@ -13,7 +13,15 @@
  namespace t3k::ui {
  
  namespace {
 -constexpr int kHeaderGap = 24;
-+constexpr int kHeaderGap = design::kCoarsePointer ? 16 : 24;
-+constexpr int kHeaderBtnSize = design::kCoarsePointer ? 36 : theme::kIconBoxSize;
-+constexpr int kHeaderIconSize = design::kCoarsePointer ? 20 : theme::kIconSize;
++constexpr int kHeaderGap = design::kCoarsePointer ? 8 : 24;
++constexpr int kHeaderBtnSize = design::kCoarsePointer ? 55 : theme::kIconBoxSize;
++constexpr int kHeaderIconSize = design::kCoarsePointer ? 30 : theme::kIconSize;
++constexpr int kNormalizeBtnSize = design::kCoarsePointer ? 36 : theme::kIconBoxSize;
 +constexpr int kHeaderTextBoxH = design::kCoarsePointer ? 28 : theme::kTextBoxHeight;
 +constexpr float kHeaderTextFontPx = design::kCoarsePointer ? 17.0f : 12.0f;
 +constexpr int kHeaderTextPadX = design::kCoarsePointer ? 7 : 4;
@@ -1682,18 +1683,18 @@ index e3a0261..eee4539 100644
  constexpr int kBodyGap = 24;
  constexpr int kImageSize = 192;
  constexpr int kImageSizeInfo = 160;
-@@ -22,8 +29,8 @@ constexpr int kRailMeterLength = 160;
+@@ -22,8 +30,8 @@ constexpr int kRailMeterLength = 160;
  constexpr int kRailGap = 12;
  constexpr int kNormalizeGap = 10;
  constexpr int kInfoBottomPad = 24;
 -constexpr int kEqPillPadX = 12, kEqPillPadY = 4, kEqPillGap = 16;
 -constexpr int kSelectHeight = 36;
-+constexpr int kEqPillPadX = 12, kEqPillPadY = design::kCoarsePointer ? 5 : 4, kEqPillGap = design::kCoarsePointer ? 12 : 16;
++constexpr int kEqPillPadX = design::kCoarsePointer ? 8 : 12, kEqPillPadY = design::kCoarsePointer ? 3 : 4, kEqPillGap = design::kCoarsePointer ? 8 : 16;
 +constexpr int kSelectHeight = ModelSelect::kHeight;
  constexpr float kImageBusyOpacity = 0.35f;
  const juce::Colour kNestedTrack(118, 118, 128);
  
-@@ -49,14 +56,16 @@ void pinBottom(juce::Component& child, int columnX, int columnW, int bottom) {
+@@ -49,14 +57,16 @@ void pinBottom(juce::Component& child, int columnX, int columnW, int bottom) {
  // model carries calibration data, GRAY when it doesn't.
  class BlockCard::Indicator : public juce::Component {
  public:
@@ -1712,7 +1713,7 @@ index e3a0261..eee4539 100644
                  active_ ? theme::kWhite : theme::kGray);
    }
  
-@@ -107,6 +116,12 @@ BlockCard::~BlockCard() {
+@@ -107,6 +117,12 @@ BlockCard::~BlockCard() {
  
  // Construction
  void BlockCard::buildHeader() {
@@ -1725,7 +1726,7 @@ index e3a0261..eee4539 100644
    power_.onClick = [this] {
      enabled_ = !enabled_;
      services_.chain.setBlockParam(block_.blockId, "enabled", enabled_);
-@@ -138,10 +153,13 @@ void BlockCard::buildHeader() {
+@@ -138,10 +154,13 @@ void BlockCard::buildHeader() {
  
    auto viewStyle = SegmentedText::selection();
    viewStyle.track = kNestedTrack.withAlpha(0.24f);
@@ -1741,7 +1742,7 @@ index e3a0261..eee4539 100644
        viewStyle);
    eqView_->onCellClick = [this](int index) {
      eqViewMode_ = index == 0 ? BlockEqView::View::sliders : BlockEqView::View::graph;
-@@ -175,15 +193,27 @@ void BlockCard::buildBody() {
+@@ -175,15 +194,27 @@ void BlockCard::buildBody() {
    in_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "inputGain", static_cast<double>(v)); };
    out_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "outputGain", static_cast<double>(v)); };
    mix_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "mix", static_cast<double>(v)); };
@@ -1764,14 +1765,14 @@ index e3a0261..eee4539 100644
      services_.chain.setBlockParam(block_.blockId, "normalize", normalizeOn_);
      syncFromBlock();
    };
-+  normalize_.setSize(kHeaderBtnSize, kHeaderBtnSize);
++  normalize_.setSize(kNormalizeBtnSize, kNormalizeBtnSize);
    normalizeWrap_.addAndMakeVisible(normalize_);
 -  normalizeWrap_.setSize(theme::kIconBoxSize, theme::kIconBoxSize);
-+  normalizeWrap_.setSize(kHeaderBtnSize, kHeaderBtnSize);
++  normalizeWrap_.setSize(kNormalizeBtnSize, kNormalizeBtnSize);
    body_.addChildComponent(normalizeWrap_);
  
    image_.setCornerRadius(kImageRadius);
-@@ -308,10 +338,14 @@ void BlockCard::syncHeader() {
+@@ -308,10 +339,14 @@ void BlockCard::syncHeader() {
    if (signature != sizeSignature_) {
      sizeSignature_ = signature;
      size_.reset();
@@ -1787,7 +1788,7 @@ index e3a0261..eee4539 100644
        size_->onCellClick = [this](int index) {
          slimFull_ = index == 1;
          services_.chain.setBlockSlimSize(block_.blockId, slimFull_ ? kSlimSizeFull : kSlimSizeLite);
-@@ -322,7 +356,7 @@ void BlockCard::syncHeader() {
+@@ -322,7 +357,7 @@ void BlockCard::syncHeader() {
        // the setting.
        size_ = std::make_unique<SegmentedText>(
            std::vector<SegmentedText::Cell>{{slimFull_ ? "FULL" : "LITE", help::Key::blockSizeChip}},
@@ -1796,7 +1797,7 @@ index e3a0261..eee4539 100644
        size_->setInteractive(false);
      }
      if (size_) addAndMakeVisible(*size_);
-@@ -461,7 +495,7 @@ void BlockCard::setShowInfo(bool show) {
+@@ -461,7 +496,7 @@ void BlockCard::setShowInfo(bool show) {
  void BlockCard::setBodyView() {
    const auto view = body();
    if (eqEditor_) eqEditor_->setVisible(view == Body::eq);
@@ -1805,7 +1806,7 @@ index e3a0261..eee4539 100644
      c->setVisible(view == Body::tone);
    normalizeWrap_.setVisible(view == Body::tone && isNam() &&
                              services_.prefs.getBool(UiPrefs::kShowBlockNormalizeControl, false));
-@@ -543,33 +577,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+@@ -543,33 +578,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
  
  void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
    const auto content = body.reduced(kBodyPadding);
@@ -1825,7 +1826,7 @@ index e3a0261..eee4539 100644
    // not the normalize button widens the bottom row to its left.
    const bool normalize = normalizeWrap_.isVisible();
 -  const int outRailW = knobW + (normalize ? theme::kIconBoxSize + kNormalizeGap : 0);
-+  const int outRailW = knobW + (normalize ? kHeaderBtnSize + kNormalizeGap : 0);
++  const int outRailW = knobW + (normalize ? kNormalizeBtnSize + kNormalizeGap : 0);
    const int outX = content.getRight() - outRailW;
 -  pinBottom(out_, content.getRight() - knobW, knobW, bottom);
 -  meterSlot = juce::Rectangle<int>(content.getRight() - knobW, content.getY(), knobW, out_.getY() - kRailGap - content.getY());
@@ -1836,8 +1837,8 @@ index e3a0261..eee4539 100644
      // Bottom-aligned with the knob, nudged up to centre on the knob face.
 -    const int nudge = (knobW - theme::kIconBoxSize) / 2;
 -    normalizeWrap_.setTopLeftPosition(outX, bottom - theme::kIconBoxSize - nudge);
-+    const int nudge = (knobW - kHeaderBtnSize) / 2;
-+    normalizeWrap_.setTopLeftPosition(outX, bottom - kHeaderBtnSize - nudge);
++    const int nudge = (knobW - kNormalizeBtnSize) / 2;
++    normalizeWrap_.setTopLeftPosition(outX, bottom - kNormalizeBtnSize - nudge);
      normalize_.setTopLeftPosition(0, 0);
    }
  
@@ -1849,7 +1850,7 @@ index e3a0261..eee4539 100644
    // Centre column: artwork + meta on top, the picker spanning the bottom.
    const int centreX = x + knobW + kBodyGap;
 diff --git a/plugin/ui/views/block/BlockCard.h b/plugin/ui/views/block/BlockCard.h
-index 6074e6a..db39c84 100644
+index 6074e6a..ca032e7 100644
 --- a/plugin/ui/views/block/BlockCard.h
 +++ b/plugin/ui/views/block/BlockCard.h
 @@ -20,6 +20,7 @@
@@ -1866,7 +1867,7 @@ index 6074e6a..db39c84 100644
    static constexpr int kWidth = 800;
 -  static constexpr int kHeaderHeight = 45;
 -  static constexpr int kBodyHeight = 275;
-+  static constexpr int kHeaderHeight = design::kCoarsePointer ? 63 : 45;
++  static constexpr int kHeaderHeight = design::kCoarsePointer ? 67 : 45;
 +  static constexpr int kBodyHeight = design::kCoarsePointer ? 308 : 275;
    static constexpr int kBodyPadding = 16;
    static constexpr int kHeight = kHeaderHeight + kBodyHeight;
@@ -1896,7 +1897,7 @@ index 13ebf36..7ae7418 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/ChainView.cpp b/plugin/ui/views/gallery/ChainView.cpp
-index 24177d8..459a503 100644
+index 24177d8..a7ec50e 100644
 --- a/plugin/ui/views/gallery/ChainView.cpp
 +++ b/plugin/ui/views/gallery/ChainView.cpp
 @@ -4,6 +4,7 @@
@@ -1912,7 +1913,7 @@ index 24177d8..459a503 100644
  
  namespace {
 -constexpr int kTitleSize = 16;
-+constexpr int kTitleSize = design::kCoarsePointer ? 32 : 16;
++constexpr int kTitleSize = design::kCoarsePointer ? 28 : 16;
  
  template <typename T>
  void arrayMove(std::vector<T>& v, int from, int to) {
@@ -1955,7 +1956,7 @@ index 24177d8..459a503 100644
  }
  
 diff --git a/plugin/ui/views/gallery/GalleryGeometry.h b/plugin/ui/views/gallery/GalleryGeometry.h
-index 8dcc86e..268b653 100644
+index 8dcc86e..b08a12b 100644
 --- a/plugin/ui/views/gallery/GalleryGeometry.h
 +++ b/plugin/ui/views/gallery/GalleryGeometry.h
 @@ -5,11 +5,13 @@
@@ -1967,7 +1968,7 @@ index 8dcc86e..268b653 100644
  namespace t3k::ui::gallery {
  
 -inline constexpr int kTileSize = 224;
-+inline constexpr int kTileSize = design::kCoarsePointer ? 336 : 224;
++inline constexpr int kTileSize = design::kCoarsePointer ? 310 : 224;
  // Stereo shows two lanes, so its tiles shrink to fit the fixed height.
 -inline constexpr int kStereoTileSize = 160;
 +inline constexpr int kStereoTileSize = design::kCoarsePointer ? 210 : 160;
@@ -2005,7 +2006,7 @@ index f7c9939..6e43e76 100644
    ledSlot_.setTopLeftPosition(getWidth() - kLedInset - BlockLed::kSize,
                                getHeight() - kLedInset - BlockLed::kSize);
 diff --git a/plugin/ui/views/gallery/ToneTile.h b/plugin/ui/views/gallery/ToneTile.h
-index 2eec71f..ba74f7f 100644
+index 2eec71f..2092b1d 100644
 --- a/plugin/ui/views/gallery/ToneTile.h
 +++ b/plugin/ui/views/gallery/ToneTile.h
 @@ -7,6 +7,8 @@
@@ -2024,13 +2025,58 @@ index 2eec71f..ba74f7f 100644
 -  static constexpr int kChromeHeight = 32;
 -  static constexpr int kChromePad = 4;
 -  static constexpr int kChromeGap = 16;
-+  static constexpr int kChromeButtonSize = design::kCoarsePointer ? 38 : theme::kIconBoxSize;
-+  static constexpr int kChromeHeight = design::kCoarsePointer ? 50 : 32;
++  static constexpr int kChromeButtonSize = design::kCoarsePointer ? 55 : theme::kIconBoxSize;
++  static constexpr int kChromeHeight = design::kCoarsePointer ? 67 : 32;
 +  static constexpr int kChromePad = design::kCoarsePointer ? 6 : 4;
-+  static constexpr int kChromeGap = design::kCoarsePointer ? 10 : 16;
++  static constexpr int kChromeGap = design::kCoarsePointer ? 8 : 16;
    static constexpr int kLedInset = 8;
    static constexpr int kGlyphSize = 64;
  
+diff --git a/plugin/ui/views/settings/SettingsScreen.cpp b/plugin/ui/views/settings/SettingsScreen.cpp
+index d80ceff..8762154 100644
+--- a/plugin/ui/views/settings/SettingsScreen.cpp
++++ b/plugin/ui/views/settings/SettingsScreen.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <cmath>
+ 
++#include "core/Design.h"
+ #include "core/Fonts.h"
+ #include "core/NoDefaultFocus.h"
+ #include "core/Paint.h"
+@@ -181,11 +182,27 @@ juce::Rectangle<int> SettingsScreen::columnBounds() const {
+ }
+ 
+ void SettingsScreen::layoutColumn() {
+-  const auto column = columnBounds().reduced(kPadX, 0);
+-  const int stackH = juce::roundToInt(stack_.heightFor(static_cast<float>(column.getWidth())));
+-  const int contentH = juce::jmax(getHeight(), kPadTop + stackH + kPadBottom);
+-  content_.setSize(getWidth(), contentH);
+-  stack_.setBounds(column.getX(), kPadTop, column.getWidth(), stackH);
++  if constexpr (design::kCoarsePointer) {
++    constexpr float kTouchScale = 1.4f;
++    constexpr int kTouchMaxWidth = 620;
++    const float maxOuterW = juce::jmin(static_cast<float>(kTouchMaxWidth), getWidth() / kTouchScale);
++    const int logicColW = juce::jmax(200, juce::roundToInt(maxOuterW) - 2 * kPadX);
++    const int stackH = juce::roundToInt(stack_.heightFor(static_cast<float>(logicColW)));
++    const int scaledW = juce::roundToInt(logicColW * kTouchScale);
++    const int scaledH = juce::roundToInt(stackH * kTouchScale);
++    const int contentH = juce::jmax(getHeight(), kPadTop + scaledH + kPadBottom);
++    content_.setSize(getWidth(), contentH);
++    const int x = (getWidth() - scaledW) / 2;
++    stack_.setBounds(0, 0, logicColW, stackH);
++    stack_.setTransform(juce::AffineTransform::scale(kTouchScale)
++                            .translated(static_cast<float>(x), static_cast<float>(kPadTop)));
++  } else {
++    const auto column = columnBounds().reduced(kPadX, 0);
++    const int stackH = juce::roundToInt(stack_.heightFor(static_cast<float>(column.getWidth())));
++    const int contentH = juce::jmax(getHeight(), kPadTop + stackH + kPadBottom);
++    content_.setSize(getWidth(), contentH);
++    stack_.setBounds(column.getX(), kPadTop, column.getWidth(), stackH);
++  }
+ }
+ 
+ void SettingsScreen::paint(juce::Graphics& g) { g.fillAll(theme::kBlack); }
 diff --git a/plugin/ui/views/settings/SystemSettingsPage.cpp b/plugin/ui/views/settings/SystemSettingsPage.cpp
 index bbd3b61..5db2caa 100644
 --- a/plugin/ui/views/settings/SystemSettingsPage.cpp
@@ -2047,7 +2093,7 @@ index bbd3b61..5db2caa 100644
  }
  
 diff --git a/plugin/ui/widgets/ChromeIconButton.cpp b/plugin/ui/widgets/ChromeIconButton.cpp
-index d6b7174..0646946 100644
+index d6b7174..5b46f76 100644
 --- a/plugin/ui/widgets/ChromeIconButton.cpp
 +++ b/plugin/ui/widgets/ChromeIconButton.cpp
 @@ -87,7 +87,8 @@ void ChromeIconButton::paintButton(juce::Graphics& g, bool, bool) {
@@ -2055,7 +2101,7 @@ index d6b7174..0646946 100644
    if (border) paint::border(g, box, theme::kIconBoxRadius, border->withMultipliedAlpha(alpha));
  
 -  const auto glyph = juce::Rectangle<float>(theme::kIconSize, theme::kIconSize).withCentre(box.getCentre());
-+  const float glyphSize = box.getWidth() >= 34.0f ? 20.0f : (box.getWidth() >= 28.0f ? 18.0f : static_cast<float>(theme::kIconSize));
++  const float glyphSize = box.getWidth() >= 50.0f ? 30.0f : (box.getWidth() >= 34.0f ? 20.0f : (box.getWidth() >= 28.0f ? 18.0f : static_cast<float>(theme::kIconSize)));
 +  const auto glyph = juce::Rectangle<float>(glyphSize, glyphSize).withCentre(box.getCentre());
    if (svg_ != nullptr)
      Icons::draw(g, svg_, glyph, colour.withMultipliedAlpha(alpha));
