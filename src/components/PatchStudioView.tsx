@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v4.7（真寬螢幕滿版）：已從 takiviko/tone3000-plugin (android-port) 修改 25 個檔案產出真實 git diff（完整保留 v3 Hotone Jogg USB Direct / EMSGSIZE 修復、v4 可隱藏／固定底部調整欄與 v4.6 不閃退沉浸式全螢幕＋預設隱藏 HintBar；新增 PluginRoot::setDesignWidth 動態寬度，讓 S23 Ultra 等超寬螢幕手機橫向撐滿整片螢幕、消除左右黑邊，頂部列／橫幅／底部調整欄與訊號鏈自動鋪滿，第 4 個效果方塊不再被裁切；桌面與 4:3 平板維持不變）。已通過 git apply --reverse --check。'
+                    ? 'Patch v4.8（觸控操作放大＋Preset 搜尋防彈鍵盤）：已從 takiviko/tone3000-plugin (android-port) 修改 32 個檔案產出真實 git diff（完整保留 v3 Hotone Jogg USB Direct / EMSGSIZE 修復、v4 可隱藏／固定底部調整欄、v4.6 不閃退全螢幕＋預設隱藏 HintBar 與 v4.7 寬螢幕滿版；新增觸控版放大按鈕與字級—效果方塊電源／替換／刪除 32×32、頂部列 Undo/Redo/Tuner/Preset 按鈕、Preset 清單列高 42、底部 ^ Controls 標籤 156×34 與調整欄 Pin/Hide 36×24；並將 Preset 清單改為預設顯示標題＋放大鏡按鈕，避免一開啟就自動彈出手機鍵盤）。已通過 git apply --reverse --check。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>

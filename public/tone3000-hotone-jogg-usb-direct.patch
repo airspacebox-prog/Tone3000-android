@@ -727,10 +727,10 @@ index 07ab0f5..04d366f 100644
    // Preset load / reset: close the detail view and rewind the gallery.
    void returnToGallery();
 diff --git a/plugin/ui/views/Faceplate.cpp b/plugin/ui/views/Faceplate.cpp
-index 6bc35db..78180eb 100644
+index 6bc35db..218428d 100644
 --- a/plugin/ui/views/Faceplate.cpp
 +++ b/plugin/ui/views/Faceplate.cpp
-@@ -97,6 +97,54 @@ constexpr ModeOption kStereoChainsOption{InputMode::stereo, "Stereo", help::Key:
+@@ -97,6 +97,55 @@ constexpr ModeOption kStereoChainsOption{InputMode::stereo, "Stereo", help::Key:
  // Mono row is hidden and a Dual Mono selection shows as Stereo (that's what
  // it does there). While a chain branch is active the chain has a single mono
  // source, so the stereo feeds are unavailable (native enforces the same).
@@ -777,7 +777,8 @@ index 6bc35db..78180eb 100644
 +  void paintButton(juce::Graphics& g, bool highlighted, bool) override {
 +    const auto box = getLocalBounds().toFloat();
 +    if (highlighted) paint::fill(g, box, 5.0f, theme::kHighlight.withAlpha(0.12f));
-+    Icons::draw(g, Icon::ChevronDown, juce::Rectangle<float>(13, 13).withCentre(box.getCentre()),
++    const float cs = design::kCoarsePointer ? 16.0f : 13.0f;
++    Icons::draw(g, Icon::ChevronDown, juce::Rectangle<float>(cs, cs).withCentre(box.getCentre()),
 +                highlighted ? theme::kWhite : theme::kMuted);
 +  }
 +};
@@ -785,7 +786,7 @@ index 6bc35db..78180eb 100644
  class Faceplate::InputModeButton : public Clickable {
  public:
    explicit InputModeButton(Services& services) : Clickable("Input Mode"), services_(services) {
-@@ -268,6 +316,18 @@ Faceplate::Faceplate(Services& services)
+@@ -268,6 +317,18 @@ Faceplate::Faceplate(Services& services)
    addChildComponent(balance_);
    addAndMakeVisible(output_);
  
@@ -804,7 +805,7 @@ index 6bc35db..78180eb 100644
    for (auto* p : {&spreadEnabled_, &gateEnabled_, &pitchEnabled_}) p->onChange = [this] { syncFlags(); };
    services_.prefs.addListener(this);
    services_.chain.addListener(this);
-@@ -338,9 +398,26 @@ void Faceplate::syncFlags() {
+@@ -338,9 +399,26 @@ void Faceplate::syncFlags() {
    balance_.setVisible(balanceActive);
  }
  
@@ -832,16 +833,19 @@ index 6bc35db..78180eb 100644
  }
  
  void Faceplate::resized() {
-@@ -404,6 +481,12 @@ void Faceplate::resized() {
+@@ -404,6 +482,15 @@ void Faceplate::resized() {
    autoBalance_.setTopLeftPosition(at(x), chromeY);
    balance_.setTopLeftPosition(at(x) + box + kGroupGap, knobY(secondary));
    output_.setTopLeftPosition(at(x) + box + kGroupGap + secondary + kGroupGap, knobY(primary));
 +
-+  constexpr int kCtrlW = 24, kCtrlH = 20, kCtrlGap = 4;
++  constexpr int kCtrlW = design::kCoarsePointer ? 36 : 24;
++  constexpr int kCtrlH = design::kCoarsePointer ? 24 : 20;
++  constexpr int kCtrlGap = design::kCoarsePointer ? 6 : 4;
++  constexpr int kCtrlY = design::kCoarsePointer ? 2 : 4;
 +  if (hideButton_ != nullptr)
-+    hideButton_->setBounds(getWidth() - kCtrlW - 8, 4, kCtrlW, kCtrlH);
++    hideButton_->setBounds(getWidth() - kCtrlW - 8, kCtrlY, kCtrlW, kCtrlH);
 +  if (pinButton_ != nullptr)
-+    pinButton_->setBounds(getWidth() - kCtrlW * 2 - kCtrlGap - 8, 4, kCtrlW, kCtrlH);
++    pinButton_->setBounds(getWidth() - kCtrlW * 2 - kCtrlGap - 8, kCtrlY, kCtrlW, kCtrlH);
  }
  
  }  // namespace t3k::ui
@@ -886,11 +890,51 @@ index 6de45f1..3dea777 100644
  };
  
  }  // namespace t3k::ui
+diff --git a/plugin/ui/views/PluginHeader.cpp b/plugin/ui/views/PluginHeader.cpp
+index 951b456..378fb36 100644
+--- a/plugin/ui/views/PluginHeader.cpp
++++ b/plugin/ui/views/PluginHeader.cpp
+@@ -12,8 +12,8 @@ namespace t3k::ui {
+ 
+ namespace {
+ constexpr int kPadX = 24;
+-constexpr int kGroupGap = 40;  // between header items
+-constexpr int kPairGap = 16;   // tight pairs (undo/redo)
++constexpr int kGroupGap = design::kCoarsePointer ? 32 : 40;  // between header items
++constexpr int kPairGap = design::kCoarsePointer ? 12 : 16;   // tight pairs (undo/redo)
+ constexpr int kLogoWidth = 160;
+ constexpr int kLogoHeight = 24;  // 160 * 32 / 210, rounded like the browser
+ }  // namespace
+@@ -35,7 +35,7 @@ PluginHeader::PluginHeader(Services& services)
+     : services_(services),
+       logo_(std::make_unique<LogoLink>()),
+       presetBar_(services),
+-      tuner_(custom_icons::kTuningFork, 28, 18) {
++      tuner_(custom_icons::kTuningFork, design::kCoarsePointer ? 38 : 28, design::kCoarsePointer ? 22 : 18) {
+   addAndMakeVisible(*logo_);
+   addAndMakeVisible(presetBar_);
+ 
+diff --git a/plugin/ui/views/PluginHeader.h b/plugin/ui/views/PluginHeader.h
+index 29a7950..a00c960 100644
+--- a/plugin/ui/views/PluginHeader.h
++++ b/plugin/ui/views/PluginHeader.h
+@@ -45,8 +45,9 @@ private:
+   PresetBar presetBar_;
+   StereoModeToggle stereo_;
+   IconButton tuner_;
+-  IconButton undo_{Icon::Undo2, 28};
+-  IconButton redo_{Icon::Redo2, 28};
++  static constexpr int kIconBox = design::kCoarsePointer ? 36 : 28;
++  IconButton undo_{Icon::Undo2, kIconBox};
++  IconButton redo_{Icon::Redo2, kIconBox};
+   AccountMenu account_;
+   bool tunerShown_ = false;
+ };
 diff --git a/plugin/ui/views/PluginRoot.cpp b/plugin/ui/views/PluginRoot.cpp
-index 9aaa2e6..f4ddd42 100644
+index 9aaa2e6..f3d26d9 100644
 --- a/plugin/ui/views/PluginRoot.cpp
 +++ b/plugin/ui/views/PluginRoot.cpp
-@@ -3,15 +3,44 @@
+@@ -3,15 +3,46 @@
  #include "core/Design.h"
  #include "core/Help.h"
  #include "core/NoDefaultFocus.h"
@@ -905,9 +949,9 @@ index 9aaa2e6..f4ddd42 100644
  namespace {
  // Faceplate.tsx PLATE_HEIGHT; the toast floats 24px above it.
  constexpr int kToastGap = 24;
-+constexpr int kHandleWidth = 116;
-+constexpr int kHandleHeight = 24;
-+constexpr int kHandleBottomGap = 6;
++constexpr int kHandleWidth = design::kCoarsePointer ? 156 : 116;
++constexpr int kHandleHeight = design::kCoarsePointer ? 34 : 24;
++constexpr int kHandleBottomGap = design::kCoarsePointer ? 8 : 6;
  }  // namespace
  
 +class PluginRoot::FaceplateHandle : public Clickable {
@@ -917,16 +961,18 @@ index 9aaa2e6..f4ddd42 100644
 +  }
 +  void paintButton(juce::Graphics& g, bool highlighted, bool) override {
 +    const auto box = getLocalBounds().toFloat();
-+    paint::fill(g, box, 12.0f,
++    const float radius = box.getHeight() * 0.5f;
++    paint::fill(g, box, radius,
 +                highlighted ? theme::kSurfaceRaised.brighter(0.10f) : theme::kSurfaceRaised.withAlpha(0.94f));
-+    paint::border(g, box, 12.0f,
++    paint::border(g, box, radius,
 +                  highlighted ? theme::kWhite.withAlpha(0.45f) : theme::kBorder, 1.0f);
-+    auto row = getLocalBounds().reduced(12, 0);
++    auto row = getLocalBounds().reduced(design::kCoarsePointer ? 16 : 12, 0);
++    const float iconS = design::kCoarsePointer ? 16.0f : 12.0f;
 +    Icons::draw(g, Icon::ChevronUp,
-+                juce::Rectangle<float>(12.0f, 12.0f).withCentre({row.getX() + 6.0f, box.getCentreY()}),
++                juce::Rectangle<float>(iconS, iconS).withCentre({row.getX() + iconS * 0.5f, box.getCentreY()}),
 +                highlighted ? theme::kWhite : theme::kMuted);
-+    row.removeFromLeft(16);
-+    paint::text(g, "Controls", row, Fonts::sans(11, true),
++    row.removeFromLeft(static_cast<int>(iconS) + 6);
++    paint::text(g, "Controls", row, Fonts::sans(design::kCoarsePointer ? 13 : 11, true),
 +                highlighted ? theme::kWhite : theme::kMuted,
 +                juce::Justification::centredLeft);
 +  }
@@ -935,7 +981,7 @@ index 9aaa2e6..f4ddd42 100644
  PluginRoot::PluginRoot(Services& services)
      : services_(services),
        header_(services),
-@@ -52,6 +81,20 @@ PluginRoot::PluginRoot(Services& services)
+@@ -52,6 +83,20 @@ PluginRoot::PluginRoot(Services& services)
    main_.chainScreen().onSelectTone = [this](ChainSide side, const std::string& id) {
      services_.loadFlow.select(side, id);
    };
@@ -956,7 +1002,7 @@ index 9aaa2e6..f4ddd42 100644
    services_.loadFlow.onShowBrowser = [this](bool show) { setBrowserShown(show); };
    // A browse-intent login (a sign-in CTA inside the browser) comes back to
    // the browser.
-@@ -59,9 +102,36 @@ PluginRoot::PluginRoot(Services& services)
+@@ -59,9 +104,36 @@ PluginRoot::PluginRoot(Services& services)
  
    header_.onOpenSettings = [this] { openSettings(); };
  
@@ -993,7 +1039,7 @@ index 9aaa2e6..f4ddd42 100644
    addChildComponent(hintBar_);
    addChildComponent(banner_);
  
-@@ -207,10 +277,17 @@ void PluginRoot::setStretch(int px) {
+@@ -207,10 +279,17 @@ void PluginRoot::setStretch(int px) {
    applyDesignSize();
  }
  
@@ -1012,7 +1058,7 @@ index 9aaa2e6..f4ddd42 100644
  }
  
  // Banner choreography
-@@ -320,8 +397,30 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
+@@ -320,8 +399,30 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
    // focus (a text field) has already done so: keep focus when it sits on the
    // pressed component's line of ancestry either way (an editor inside its
    // field, a row inside its popover).
@@ -1044,7 +1090,7 @@ index 9aaa2e6..f4ddd42 100644
    if (focused == nullptr || pressed == nullptr || !root_.isParentOf(focused)) return;
    if (focused == pressed || focused->isParentOf(pressed) || pressed->isParentOf(focused)) return;
    focused->giveAwayKeyboardFocus();
-@@ -330,9 +429,17 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
+@@ -330,9 +431,17 @@ void PluginRoot::FocusPolicy::mouseDown(const juce::MouseEvent& e) {
  bool PluginRoot::keyPressed(const juce::KeyPress& key) {
    if (key != juce::KeyPress::escapeKey) return false;
    auto* focused = getCurrentlyFocusedComponent();
@@ -1065,7 +1111,7 @@ index 9aaa2e6..f4ddd42 100644
  }
  
  void PluginRoot::bannerShow() {
-@@ -406,10 +513,27 @@ void PluginRoot::setBrowserShown(bool shown) {
+@@ -406,10 +515,27 @@ void PluginRoot::setBrowserShown(bool shown) {
  void PluginRoot::syncTakeovers() {
    const bool tuner = tunerShown(), browser = browserShown(), signIn = signInShown();
    const bool column = browser || signIn;  // something covers the whole column
@@ -1094,7 +1140,7 @@ index 9aaa2e6..f4ddd42 100644
  }
  
  void PluginRoot::closeTunerThen(const std::function<void()>& fn) {
-@@ -469,21 +593,39 @@ void PluginRoot::resized() {
+@@ -469,21 +595,39 @@ void PluginRoot::resized() {
    // plus the stretch); while the window has the strip's space but the
    // banner isn't shown yet, the gap at the bottom is black on black.
    const int slotH = bannerPhase_ == BannerPhase::shown ? AppBanner::kHeight : 0;
@@ -1171,6 +1217,240 @@ index cef96e9..ed55407 100644
  
    BannerPhase bannerPhase_ = BannerPhase::hidden;
    DelayedCall bannerWait_;
+diff --git a/plugin/ui/views/PresetBar.cpp b/plugin/ui/views/PresetBar.cpp
+index 03eb9c1..496ecfd 100644
+--- a/plugin/ui/views/PresetBar.cpp
++++ b/plugin/ui/views/PresetBar.cpp
+@@ -20,7 +20,7 @@ namespace {
+ const juce::Colour kMutedText = theme::kGray;
+ constexpr int kPanelGap = 10;    // top: calc(100% + 10)
+ constexpr int kPanelInset = -8;  // left: -8
+-constexpr int kRowHeight = 32;
++constexpr int kRowHeight = design::kCoarsePointer ? 42 : 32;
+ constexpr int kSectionHeaderHeight = 32;  // 14px bold + 8px padding top/bottom
+ constexpr int kListMaxHeight = 362;
+ constexpr int kListPadTop = 10, kListPadBottom = 12;
+@@ -80,7 +80,8 @@ public:
+   }
+   void setLit(bool lit) { lit_ = lit; repaint(); }
+   void paintButton(juce::Graphics& g, bool, bool) override {
+-    const auto box = juce::Rectangle<float>(14, 14).withCentre(getLocalBounds().toFloat().getCentre());
++    const float s = design::kCoarsePointer ? 18.0f : 14.0f;
++    const auto box = juce::Rectangle<float>(s, s).withCentre(getLocalBounds().toFloat().getCentre());
+     Icons::draw(g, icon_, box, lit_ ? theme::kWhite : kMutedText);
+   }
+ 
+@@ -101,7 +102,7 @@ public:
+     repaint();
+   }
+   void paintButton(juce::Graphics& g, bool, bool) override {
+-    paint::text(g, text_, getLocalBounds().reduced(6, 0), Fonts::sans(14),
++    paint::text(g, text_, getLocalBounds().reduced(6, 0), Fonts::sans(design::kCoarsePointer ? 15 : 14),
+                 active_ ? theme::kWhite : kMutedText, juce::Justification::centred);
+   }
+ 
+@@ -183,16 +184,38 @@ private:
+ // Preset browser
+ class PresetBar::BrowsePanel : public Popover {
+ public:
+-  static constexpr int kWidth = 360;
++  static constexpr int kWidth = design::kCoarsePointer ? 400 : 360;
+   static constexpr int kPad = 12;
+-  static constexpr int kSearchHeight = 33;  // 13px text + 8px padding + 1px border
++  static constexpr int kSearchHeight = design::kCoarsePointer ? 40 : 33;
++  static constexpr int kToolBtn = design::kCoarsePointer ? 36 : 29;
+ 
+   explicit BrowsePanel(PresetBar& owner) : owner_(owner) {
++    addAndMakeVisible(title_);
++
+     search_.setPlaceholder("Search presets");
+     search_.setPadding(8, 32, 12);
+     search_.setLeadingIcon(Icon::Search, 14, 12, kMutedText);
+     search_.onChange = [this](const juce::String&) { rebuild(); };
+-    addAndMakeVisible(search_);
++    addChildComponent(search_);
++
++    searchToggle_.setTitle("Search presets");
++    searchToggle_.setHelpText("Search presets");
++    searchToggle_.onClick = [this] {
++      searching_ = !searching_;
++      search_.setVisible(searching_);
++      title_.setVisible(!searching_);
++      searchToggle_.setFilled(searching_);
++      searchToggle_.setColour(searching_ ? theme::kWhite : kMutedText);
++      if (searching_) {
++        resized();
++        search_.focus();
++      } else {
++        search_.setText({});
++        unfocusAllComponents();
++        rebuild();
++      }
++    };
++    addAndMakeVisible(searchToggle_);
+ 
+     pcToggle_.onClick = [this] {
+       owner_.services_.prefs.setBool(UiPrefs::kShowPresetPcNumbers, !showPc());
+@@ -210,12 +233,17 @@ public:
+ 
+   void show() {
+     search_.setText({});
++    searching_ = false;
++    search_.setVisible(false);
++    title_.setVisible(true);
++    searchToggle_.setFilled(false);
++    searchToggle_.setColour(kMutedText);
+     renamingId_.clear();
+     reordering_ = false;
+     ordered_.reset();
+     rebuild();
+     open(owner_, Align::left, kPanelGap, kPanelInset);
+-    search_.focus();
++    // Keep keyboard dismissed when opening Presets; user taps the search icon to filter.
+   }
+ 
+   // Store refresh: drop the optimistic order unless a drag is in flight.
+@@ -233,12 +261,16 @@ public:
+   void resized() override {
+     auto area = contentBounds().reduced(kPad, 0).withTrimmedTop(kPad);
+     auto row = area.removeFromTop(kSearchHeight);
+-    // Row: search (flex 1) · [PC toggle] · [reorder toggle], gap 6.
++    // Row: title or search (flex 1) · [search toggle] · [PC toggle] · [reorder toggle], gap 6.
+     if (reorderToggle_.isVisible())
+-      reorderToggle_.setBounds(row.removeFromRight(29).withSizeKeepingCentre(29, 29)),
++      reorderToggle_.setBounds(row.removeFromRight(kToolBtn).withSizeKeepingCentre(kToolBtn, kToolBtn)),
+           row.removeFromRight(6);
+     if (pcToggle_.isVisible())
+-      pcToggle_.setBounds(row.removeFromRight(29).withSizeKeepingCentre(29, 29)), row.removeFromRight(6);
++      pcToggle_.setBounds(row.removeFromRight(kToolBtn).withSizeKeepingCentre(kToolBtn, kToolBtn)),
++          row.removeFromRight(6);
++    searchToggle_.setBounds(row.removeFromRight(kToolBtn).withSizeKeepingCentre(kToolBtn, kToolBtn));
++    row.removeFromRight(6);
++    title_.setBounds(row);
+     search_.setBounds(row);
+     viewport_.setBounds(area);
+     content_.setSize(viewport_.getWidth(), content_.getHeight());
+@@ -264,9 +296,16 @@ private:
+   void endDrag(Row& row);
+ 
+   PresetBar& owner_;
++  Label title_{"Presets", Fonts::sans(design::kCoarsePointer ? 16 : 14, true), theme::kWhite,
++               juce::BorderSize<int>(0, 4, 0, 4)};
+   TextField search_;
+-  GlyphButton pcToggle_{Icon::MidiPort, 15, 7, help::Key::presetPcToggle};
+-  GlyphButton reorderToggle_{Icon::ArrowUpDown, 15, 7, help::Key::presetReorder};
++  GlyphButton searchToggle_{Icon::Search, design::kCoarsePointer ? 18 : 15,
++                            design::kCoarsePointer ? 9 : 7, help::Key::presetBrowse};
++  GlyphButton pcToggle_{Icon::MidiPort, design::kCoarsePointer ? 18 : 15,
++                        design::kCoarsePointer ? 9 : 7, help::Key::presetPcToggle};
++  GlyphButton reorderToggle_{Icon::ArrowUpDown, design::kCoarsePointer ? 18 : 15,
++                             design::kCoarsePointer ? 9 : 7, help::Key::presetReorder};
++  bool searching_ = false;
+   DragScroller viewport_{DragScroller::Axis::vertical, DragScroller::Keys::none};  // the arrows walk the rows
+   juce::Component content_;
+   std::vector<std::unique_ptr<juce::Component>> items_;  // headers, rows, empty text
+@@ -676,11 +715,12 @@ void PresetBar::paint(juce::Graphics& g) {
+ 
+ void PresetBar::resized() {
+   auto pill = getLocalBounds().removeFromLeft(kPillWidth).reduced(4, 0);
+-  prev_->setBounds(pill.removeFromLeft(22));
+-  next_->setBounds(pill.removeFromRight(22));
++  const int chevW = design::kCoarsePointer ? 30 : 22;
++  prev_->setBounds(pill.removeFromLeft(chevW));
++  next_->setBounds(pill.removeFromRight(chevW));
+   name_->setBounds(pill);
+-  save_.setBounds(kPillWidth + 8, (kHeight - 28) / 2, 28, 28);
+-  newButton_.setBounds(kPillWidth + 8 + 28 + 8, (kHeight - 28) / 2, 28, 28);
++  save_.setBounds(kPillWidth + 8, (kHeight - kActionSize) / 2, kActionSize, kActionSize);
++  newButton_.setBounds(kPillWidth + 8 + kActionSize + 8, (kHeight - kActionSize) / 2, kActionSize, kActionSize);
+ }
+ 
+ }  // namespace t3k::ui
+diff --git a/plugin/ui/views/PresetBar.h b/plugin/ui/views/PresetBar.h
+index 8faeb64..10569b7 100644
+--- a/plugin/ui/views/PresetBar.h
++++ b/plugin/ui/views/PresetBar.h
+@@ -11,6 +11,7 @@
+ 
+ #include <juce_gui_basics/juce_gui_basics.h>
+ 
++#include "core/Design.h"
+ #include "services/Services.h"
+ #include "widgets/IconButton.h"
+ 
+@@ -21,9 +22,10 @@ class PresetBar : public juce::Component,
+                   private ChainStore::Listener,
+                   private UiPrefs::Listener {
+ public:
+-  static constexpr int kHeight = 36;
+-  static constexpr int kPillWidth = 202;
+-  static constexpr int kWidth = kPillWidth + 8 + 28 + 8 + 28;
++  static constexpr int kActionSize = design::kCoarsePointer ? 36 : 28;
++  static constexpr int kHeight = design::kCoarsePointer ? 44 : 36;
++  static constexpr int kPillWidth = design::kCoarsePointer ? 236 : 202;
++  static constexpr int kWidth = kPillWidth + 8 + kActionSize + 8 + kActionSize;
+ 
+   explicit PresetBar(Services& services);
+   ~PresetBar() override;
+@@ -61,8 +63,8 @@ private:
+   Services& services_;
+   std::unique_ptr<Chevron> prev_, next_;
+   std::unique_ptr<NameButton> name_;
+-  IconButton save_{Icon::Save, 28};
+-  IconButton newButton_{Icon::Plus, 28};
++  IconButton save_{Icon::Save, kActionSize};
++  IconButton newButton_{Icon::Plus, kActionSize};
+   std::unique_ptr<SavePanel> savePanel_;
+   std::unique_ptr<BrowsePanel> browsePanel_;
+ };
+diff --git a/plugin/ui/views/gallery/ToneTile.cpp b/plugin/ui/views/gallery/ToneTile.cpp
+index f7c9939..6e43e76 100644
+--- a/plugin/ui/views/gallery/ToneTile.cpp
++++ b/plugin/ui/views/gallery/ToneTile.cpp
+@@ -127,11 +127,11 @@ void ToneTile::resized() {
+ 
+   chrome_.setBounds(box.withHeight(kChromeHeight));
+   const int y = kChromePad;
+-  power_.setBounds(kChromePad, y, theme::kIconBoxSize, theme::kIconBoxSize);
+-  remove_.setBounds(getWidth() - kChromePad - theme::kIconBoxSize, y, theme::kIconBoxSize,
+-                    theme::kIconBoxSize);
+-  swap_.setBounds(remove_.getX() - kChromeGap - theme::kIconBoxSize, y, theme::kIconBoxSize,
+-                  theme::kIconBoxSize);
++  power_.setBounds(kChromePad, y, kChromeButtonSize, kChromeButtonSize);
++  remove_.setBounds(getWidth() - kChromePad - kChromeButtonSize, y, kChromeButtonSize,
++                    kChromeButtonSize);
++  swap_.setBounds(remove_.getX() - kChromeGap - kChromeButtonSize, y, kChromeButtonSize,
++                  kChromeButtonSize);
+ 
+   ledSlot_.setTopLeftPosition(getWidth() - kLedInset - BlockLed::kSize,
+                               getHeight() - kLedInset - BlockLed::kSize);
+diff --git a/plugin/ui/views/gallery/ToneTile.h b/plugin/ui/views/gallery/ToneTile.h
+index 2eec71f..1959628 100644
+--- a/plugin/ui/views/gallery/ToneTile.h
++++ b/plugin/ui/views/gallery/ToneTile.h
+@@ -7,6 +7,8 @@
+ #include <juce_gui_basics/juce_gui_basics.h>
+ 
+ #include "GalleryTile.h"
++#include "core/Design.h"
++#include "core/Theme.h"
+ #include "core/AlphaTween.h"
+ #include "model/ChainState.h"
+ #include "widgets/BlockLed.h"
+@@ -20,9 +22,10 @@ namespace t3k::ui {
+ 
+ class ToneTile : public GalleryTile, private Pointer::Listener {
+ public:
+-  static constexpr int kChromeHeight = 32;
+-  static constexpr int kChromePad = 4;
+-  static constexpr int kChromeGap = 16;
++  static constexpr int kChromeButtonSize = design::kCoarsePointer ? 32 : theme::kIconBoxSize;
++  static constexpr int kChromeHeight = design::kCoarsePointer ? 44 : 32;
++  static constexpr int kChromePad = design::kCoarsePointer ? 6 : 4;
++  static constexpr int kChromeGap = design::kCoarsePointer ? 10 : 16;
+   static constexpr int kLedInset = 8;
+   static constexpr int kGlyphSize = 64;
+ 
 diff --git a/plugin/ui/views/settings/SystemSettingsPage.cpp b/plugin/ui/views/settings/SystemSettingsPage.cpp
 index bbd3b61..5db2caa 100644
 --- a/plugin/ui/views/settings/SystemSettingsPage.cpp
@@ -1186,6 +1466,20 @@ index bbd3b61..5db2caa 100644
    return text;
  }
  
+diff --git a/plugin/ui/widgets/ChromeIconButton.cpp b/plugin/ui/widgets/ChromeIconButton.cpp
+index d6b7174..c19ccfd 100644
+--- a/plugin/ui/widgets/ChromeIconButton.cpp
++++ b/plugin/ui/widgets/ChromeIconButton.cpp
+@@ -87,7 +87,8 @@ void ChromeIconButton::paintButton(juce::Graphics& g, bool, bool) {
+   if (fill) paint::fill(g, box, theme::kIconBoxRadius, fill->withMultipliedAlpha(alpha));
+   if (border) paint::border(g, box, theme::kIconBoxRadius, border->withMultipliedAlpha(alpha));
+ 
+-  const auto glyph = juce::Rectangle<float>(theme::kIconSize, theme::kIconSize).withCentre(box.getCentre());
++  const float glyphSize = box.getWidth() >= 28.0f ? 18.0f : static_cast<float>(theme::kIconSize);
++  const auto glyph = juce::Rectangle<float>(glyphSize, glyphSize).withCentre(box.getCentre());
+   if (svg_ != nullptr)
+     Icons::draw(g, svg_, glyph, colour.withMultipliedAlpha(alpha));
+   else if (icon_)
 diff --git a/plugin/usb/ClockModel.cpp b/plugin/usb/ClockModel.cpp
 index d983532..d6e34d4 100644
 --- a/plugin/usb/ClockModel.cpp
