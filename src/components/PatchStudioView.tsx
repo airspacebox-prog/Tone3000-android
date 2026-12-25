@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v4：已從 takiviko/tone3000-plugin (android-port) 修改 22 個檔案產出真實 git diff（完整保留 v3 的 Hotone Jogg USB Direct / EMSGSIZE 修復，並新增方案 2 底部調整欄可隱藏／固定浮動抽屜：觸控裝置預設收合並留 ^ Controls 標籤、點已載入效果方塊自動彈出、右上角圖釘與收合鈕、狀態自動記憶且展開時主畫面不跳動）。已通過 git apply --reverse --check。'
+                    ? 'Patch v4.5：已從 takiviko/tone3000-plugin (android-port) 修改 27 個檔案產出真實 git diff（完整保留 v3 Hotone Jogg USB Direct / EMSGSIZE 修復與 v4 可隱藏／固定底部調整欄，並新增 Android 真沉浸式全螢幕、shortEdges 挖孔延伸、深色主題、display->logicalBounds 滿版尺寸，以及觸控裝置預設隱藏底部 HintBar 以釋出 36px 垂直空間）。已通過 git apply --reverse --check。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
