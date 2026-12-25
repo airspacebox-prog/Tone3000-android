@@ -26,6 +26,16 @@ jobs:
           git -C t3k-src apply "$GITHUB_WORKSPACE/public/tone3000-hotone-jogg-usb-direct.patch"
           echo "Hotone Jogg USB Direct patch applied successfully."
 
+      - name: Sync NAM Core 0.7.0 & nam-a2-engine (ARM NEON SIMD)
+        run: |
+          git -C t3k-src/plugin/NeuralAmpModelerCore fetch --depth 1 origin a17870c3b0dfc0a3a49dc053d6f34d6bd2e7a018
+          git -C t3k-src/plugin/NeuralAmpModelerCore checkout -f FETCH_HEAD
+          git -C t3k-src/plugin/NeuralAmpModelerCore submodule update --init --recursive --depth 1
+          rm -rf t3k-src/plugin/nam-a2-engine
+          git clone --depth 1 https://github.com/tone-3000/nam-a2-engine.git t3k-src/plugin/nam-a2-engine
+          git -C t3k-src/plugin/nam-a2-engine fetch --depth 1 origin 69e58b70d9c1bbc76befe88be1ecf23bf3603db3
+          git -C t3k-src/plugin/nam-a2-engine checkout -f FETCH_HEAD
+
       - name: Install host dependencies for juceaide
         run: |
           sudo apt-get update

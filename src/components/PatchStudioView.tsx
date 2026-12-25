@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v4.14（USB Direct 深度優化＋v4.13 完整修正）：已從 takiviko/tone3000-plugin (android-port) 修改/新增 47 個檔案產出真實 git diff（完整保留 v3–v4.13 所有功能與 UI/裝置修正；新增 Android Big/Prime 大核 CPU Affinity 與 FIFO/高優先權排程、timer_slack=1 減少喚醒抖動、RtWorkerPool 大核綁定、t3k_usb_audio Debug 開啟 -O3 編譯、Capture Ring 預填緩衝消除起步/定包 underrun、prepareToPlay 後重建 URB 避免過期斷音、RT 熱路徑零 heap 配置與 O(1) 聲道映射、開放 48 samples (1.0 ms) 緩衝選項與即時效能診斷 cpu/sched/cb）。已通過 git apply --reverse --check 與 g++ 編譯檢查。'
+                    ? 'Patch v4.15（v0.0.12 基底移植官方加速與登入修復＋v4.14 完整修正）：維持 android-port (v0.0.12) 穩定基底，完整保留 v3–v4.14 所有 UI 與 USB Direct 深度優化，並單獨移植官方 #329（NAM block 切片上限 256，防止高緩衝預告拖慢小封包 CPU）、#330/#360/#371（升級 NAM Core 0.7.0＋nam-a2-engine ARM NEON SIMD 加速取代已失效的舊 fork）、#335（解除 loudness normalize 增益限制）、#378（離線/無回應時保留登入狀態）與 #379（Access Token 僅傳送至 TONE3000 API 來源網域）。已通過 git apply 正反向與 g++/gcc 編譯測試。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>

@@ -1,3 +1,15 @@
+diff --git a/.gitmodules b/.gitmodules
+index 31005b0..0dec93c 100644
+--- a/.gitmodules
++++ b/.gitmodules
+@@ -5,3 +5,7 @@
+ [submodule "plugin/AudioDSPTools"]
+ 	path = plugin/AudioDSPTools
+ 	url = https://github.com/sdatkinson/AudioDSPTools.git
++[submodule "plugin/nam-a2-engine"]
++	path = plugin/nam-a2-engine
++	url = https://github.com/tone-3000/nam-a2-engine.git
++	branch = main
 diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
 index 73f425f..49f0332 100644
 --- a/android/app/src/main/AndroidManifest.xml
@@ -167,10 +179,55 @@ index 77a293b..d03fa49 100644
 +    private static native boolean nativeKernelDriverBound(int fd, int acInterface);
  }
 diff --git a/plugin/CMakeLists.txt b/plugin/CMakeLists.txt
-index 57e4086..b4b795c 100644
+index 57e4086..b7a6e1e 100644
 --- a/plugin/CMakeLists.txt
 +++ b/plugin/CMakeLists.txt
-@@ -757,4 +757,8 @@ if (T3K_ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+@@ -118,6 +118,11 @@ endforeach()
+ # ConfigParserHelper registrations (WaveNet, LSTM, SlimmableContainer, ...)
+ # are not stripped.
+ set(NAM_SRC "${CMAKE_CURRENT_SOURCE_DIR}/NeuralAmpModelerCore/NAM")
++# A2 models run on the simd engine of nam-a2-engine: its two C files, its
++# NeuralAmpModelerCore adapter, and NamA2Engine.cpp, which registers it with
++# core. They are part of this library so that everything that links NAM (the
++# plugin, the tests) gets the same A2 implementation.
++set(NAM_A2_ENGINE "${CMAKE_CURRENT_SOURCE_DIR}/nam-a2-engine")
+ add_library(NAM STATIC
+     ${NAM_SRC}/activations.cpp
+     ${NAM_SRC}/conv1d.cpp
+@@ -125,18 +130,31 @@ add_library(NAM STATIC
+     ${NAM_SRC}/convnet.cpp
+     ${NAM_SRC}/dsp.cpp
+     ${NAM_SRC}/get_dsp.cpp
++    ${NAM_SRC}/linear.cpp
+     ${NAM_SRC}/lstm.cpp
++    ${NAM_SRC}/nam_file.cpp
+     ${NAM_SRC}/ring_buffer.cpp
++    ${NAM_SRC}/sequential.cpp
++    ${NAM_SRC}/standard/a2/model.cpp
+     ${NAM_SRC}/util.cpp
+-    ${NAM_SRC}/wavenet/a2_fast.cpp
++    ${NAM_SRC}/wav.cpp
+     ${NAM_SRC}/wavenet/model.cpp
+     ${NAM_SRC}/wavenet/slimmable.cpp
++    ${NAM_A2_ENGINE}/engines/simd/a2lite/nam_a2lite.c
++    ${NAM_A2_ENGINE}/engines/simd/a2full/nam_a2full.c
++    ${NAM_A2_ENGINE}/adapters/nam-core/a2_engine_dsp.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/NamA2Engine.cpp
+ )
+ target_include_directories(NAM PUBLIC
+     ${CMAKE_CURRENT_SOURCE_DIR}/NeuralAmpModelerCore
+     ${CMAKE_CURRENT_SOURCE_DIR}/NeuralAmpModelerCore/Dependencies/eigen
+     ${CMAKE_CURRENT_SOURCE_DIR}/NeuralAmpModelerCore/Dependencies/nlohmann
+ )
++target_include_directories(NAM PRIVATE
++    ${NAM_A2_ENGINE}/engines/simd/a2lite
++    ${NAM_A2_ENGINE}/engines/simd/a2full
++    ${NAM_A2_ENGINE}/adapters/nam-core
++)
+ target_compile_options(NAM PRIVATE -fPIC)
+ # Hidden visibility, matching what JUCE sets on the plugin targets (NAM is a
+ # separate target and gets none of that). Left visible, GCC exports the
+@@ -757,4 +775,8 @@ if (T3K_ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Debug")
          target_compile_options(NAM PRIVATE -O3)
          target_link_libraries(NAM PRIVATE t3k_debug_o3)
      endif()
@@ -363,6 +420,66 @@ index 0000000..a6aba2c
 +#endif
 +
 +}  // namespace t3k::android_tuning
+diff --git a/plugin/include/NamEngine.h b/plugin/include/NamEngine.h
+index cd691c9..8f63b68 100644
+--- a/plugin/include/NamEngine.h
++++ b/plugin/include/NamEngine.h
+@@ -67,6 +67,15 @@ public:
+   /** Largest voice count an engine can carry (channel 0 and channel 1). */
+   static constexpr int kMaxVoices = 2;
+ 
++  /** Largest block one model instance is prepared for; process() feeds it
++      anything larger in slices. An A2 model copies a prepared-size stretch
++      of every layer's history on each call, however few frames the call
++      carries, so preparing from the host's promised maximum makes small
++      callbacks expensive: an AUv3 host promises 4096 and runs 64, where one
++      model costs 2-3x (github issue #328). Same idea as
++      kIrConvolverMaxBlockSize. */
++  static constexpr int kMaxInstanceBlockSize = 256;
++
+   /** Takes ownership of the model instances, all built from the same model
+       config, laid out voice-major: `voices` groups of `phases` instances,
+       where `phases` is 1 or `oversampleFactor`. One phase runs at the full
+diff --git a/plugin/include/Processor.h b/plugin/include/Processor.h
+index c2644a6..691e398 100644
+--- a/plugin/include/Processor.h
++++ b/plugin/include/Processor.h
+@@ -216,11 +216,18 @@ public:
+   // (empty clipboard, or the right lane while mono).
+   std::string pasteChainBlock(const juce::String& side, int index);
+ 
+-  // TONE3000 OAuth access token. Updated by the UI after the Select flow and
++  // TONE3000 OAuth access token and the API origin it was issued for
++  // (`https://www.tone3000.com`). Updated by the UI after the Select flow and
+   // again on every refresh. `fetchModelFromUrl` attaches it as a Bearer header
+-  // because the new TONE3000 model_url endpoints reject anonymous requests.
+-  void setAccessToken(const juce::String& token);
++  // only to URLs on that origin: a preset's `model_url` is untrusted input.
++  void setAccessToken(const juce::String& token, const juce::String& apiOrigin);
+   juce::String getAccessToken() const;
++  // The Bearer header `fetchModelFromUrl` sends to `modelUrl`: empty unless the
++  // token is set and the URL starts with `apiOrigin` (or the bare domain of a
++  // www origin) followed by a path.
++  static juce::String authorizationHeaderFor(const juce::String& modelUrl,
++                                             const juce::String& token,
++                                             const juce::String& apiOrigin);
+   
+   // Background loading (called by thread pool jobs)
+   void loadToneInBackground(const std::string& blockId, int firstModelId,
+@@ -1068,9 +1075,11 @@ private:
+     return false;
+   }
+ 
+-  // TONE3000 OAuth access token (Bearer). Read by `fetchModelFromUrl` from any
+-  // thread; written by the UI thread via `setAccessToken`.
++  // TONE3000 OAuth access token (Bearer) and its API origin. Read by
++  // `fetchModelFromUrl` from any thread; written by the UI thread via
++  // `setAccessToken`.
+   juce::String accessToken;
++  juce::String accessTokenOrigin;
+   mutable juce::CriticalSection accessTokenMutex;
+   
+   // Thread pool for background model loading
 diff --git a/plugin/include/RtWorkerPool.h b/plugin/include/RtWorkerPool.h
 index a7e391b..938bb1a 100644
 --- a/plugin/include/RtWorkerPool.h
@@ -408,6 +525,182 @@ index 635002f..01b065c 100644
  };
  
  // True when snd-usb-audio is still bound to the AudioControl interface (a
+diff --git a/plugin/src/NamA2Engine.cpp b/plugin/src/NamA2Engine.cpp
+new file mode 100644
+index 0000000..825571e
+--- /dev/null
++++ b/plugin/src/NamA2Engine.cpp
+@@ -0,0 +1,8 @@
++// Runs every A2 model on the simd engine of nam-a2-engine, by registering it
++// as NeuralAmpModelerCore's A2 implementation before main(). The NAM library
++// is linked whole, so this registration is in every binary that loads models.
++#include "a2_engine_install.h"
++
++namespace {
++const bool kInstalled = (nam_a2_engine::install(), true);
++}  // namespace
+diff --git a/plugin/src/NamEngine.cpp b/plugin/src/NamEngine.cpp
+index 9cc874b..7c8d760 100644
+--- a/plugin/src/NamEngine.cpp
++++ b/plugin/src/NamEngine.cpp
+@@ -36,6 +36,17 @@ NamEngine::NamEngine(std::vector<std::unique_ptr<nam::DSP>> modelInstances, int
+   }
+ }
+ 
++// Feed a model in slices of the size it was prepared for (models stream
++// statefully, so slicing is exact).
++static void processInSlices(nam::DSP& model, NAM_SAMPLE* input, NAM_SAMPLE* output, int frames) {
++  for (int offset = 0; offset < frames; offset += NamEngine::kMaxInstanceBlockSize) {
++    NAM_SAMPLE* inputPtrs[] = {input + offset};
++    NAM_SAMPLE* outputPtrs[] = {output + offset};
++    model.process(inputPtrs, outputPtrs,
++                  juce::jmin(NamEngine::kMaxInstanceBlockSize, frames - offset));
++  }
++}
++
+ void NamEngine::prepare(int newMaxBlockSize) {
+   maxBlockSize = newMaxBlockSize;
+ 
+@@ -49,7 +60,8 @@ void NamEngine::prepare(int newMaxBlockSize) {
+   phaseOffset = 0;
+ 
+   for (auto& instance : instances) {
+-    instance->ResetAndPrewarm(instanceSampleRate(), static_cast<int>(perPhaseCapacity));
++    instance->ResetAndPrewarm(
++        instanceSampleRate(), juce::jmin(static_cast<int>(perPhaseCapacity), kMaxInstanceBlockSize));
+ 
+     // SlimmableContainer / SlimmableWavenet: after max buffer size is set on the
+     // root DSP, SetSlimmableSize re-selects the active tier and ResetAndPrewarms
+@@ -150,9 +162,7 @@ void NamEngine::process(juce::AudioBuffer<float>& buffer, RtWorkerPool* pool, bo
+             if (j.frames <= 0)
+               return;
+             try {
+-              NAM_SAMPLE* inputPtrs[] = {j.input};
+-              NAM_SAMPLE* outputPtrs[] = {j.output};
+-              j.model->process(inputPtrs, outputPtrs, j.frames);
++              processInSlices(*j.model, j.input, j.output, j.frames);
+             } catch (...) {
+               j.failed->store(true, std::memory_order_release);
+             }
+@@ -167,9 +177,8 @@ void NamEngine::process(juce::AudioBuffer<float>& buffer, RtWorkerPool* pool, bo
+           if (frames <= 0)
+             continue;
+           const auto slot = static_cast<size_t>(slotIndex(v, p));
+-          NAM_SAMPLE* inputPtrs[] = {slotInputs[slot].data()};
+-          NAM_SAMPLE* outputPtrs[] = {slotOutputs[slot].data()};
+-          instances[slot]->process(inputPtrs, outputPtrs, frames);
++          processInSlices(*instances[slot], slotInputs[slot].data(), slotOutputs[slot].data(),
++                          frames);
+         }
+       }
+     }
+diff --git a/plugin/src/Processor.cpp b/plugin/src/Processor.cpp
+index 1f8373b..b62e423 100644
+--- a/plugin/src/Processor.cpp
++++ b/plugin/src/Processor.cpp
+@@ -1345,8 +1345,8 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+           if (!std::isfinite(modelLoudnessDb) || modelLoudnessDb < -100.0f || modelLoudnessDb > 0.0f) {
+             modelLoudnessDb = targetLufs;
+           }
+-          const float gainAdjustmentDb = juce::jlimit(-12.0f, 12.0f, targetLufs - modelLoudnessDb);
+-          blockGain = juce::Decibels::decibelsToGain(gainAdjustmentDb);
++          // Junk metadata: leave the level alone. Nothing else limits the gain.
++          blockGain = juce::Decibels::decibelsToGain(targetLufs - modelLoudnessDb);
+         }
+         block->namNormalizationSmoother.setTargetValue(blockGain);
+ 
+diff --git a/plugin/src/ProcessorChain.cpp b/plugin/src/ProcessorChain.cpp
+index 8262dde..7e42cd4 100644
+--- a/plugin/src/ProcessorChain.cpp
++++ b/plugin/src/ProcessorChain.cpp
+@@ -1683,9 +1683,10 @@ void TONE3000Processor::disableAllBlockSpectrums() {
+       block->spectrum.setEnabled(false);
+ }
+ 
+-void TONE3000Processor::setAccessToken(const juce::String& token) {
++void TONE3000Processor::setAccessToken(const juce::String& token, const juce::String& apiOrigin) {
+   juce::ScopedLock lock(accessTokenMutex);
+   accessToken = token;
++  accessTokenOrigin = apiOrigin;
+   DBG("TONE3000 access token updated (" << token.length() << " chars)");
+ }
+ 
+diff --git a/plugin/src/ProcessorModelLoader.cpp b/plugin/src/ProcessorModelLoader.cpp
+index 9bc19f6..d97fc9b 100644
+--- a/plugin/src/ProcessorModelLoader.cpp
++++ b/plugin/src/ProcessorModelLoader.cpp
+@@ -1,6 +1,6 @@
+ #include "Processor.h"
+ #include "json.hpp"
+-#include "NAM/wavenet/a2_fast.h"
++#include "NAM/standard/a2/model.h"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
+@@ -102,7 +102,7 @@ bool namConfigIsA2(const nlohmann::json& modelJson) {
+   if (architecture == "WaveNet") {
+     int channels = 0;
+     return modelJson.contains("config") &&
+-           nam::wavenet::a2_fast::is_a2_shape(modelJson["config"], &channels);
++           nam::a2::is_a2_shape(modelJson["config"], &channels);
+   }
+   if (architecture == "SlimmableContainer") {
+     if (!modelJson.contains("config") || !modelJson["config"].contains("submodels"))
+@@ -742,6 +742,23 @@ void TONE3000Processor::refreshLocalStashCopy(const juce::String& modelUrl,
+     juce::Logger::writeToLog("[LocalLoad] Couldn't restore stash copy " + stash.getFileName());
+ }
+ 
++juce::String TONE3000Processor::authorizationHeaderFor(const juce::String& modelUrl,
++                                                      const juce::String& token,
++                                                      const juce::String& apiOrigin) {
++  // A prefix match on "<origin>/", not juce::URL's host and port parsing,
++  // which reads "https://our.host:443@other.host/" as our host. A www origin
++  // also covers its bare domain, which redirects to it.
++  const juce::String origin = apiOrigin.trimCharactersAtEnd("/");
++  if (token.isEmpty() || !origin.contains("://"))
++    return {};
++  const juce::String scheme = origin.upToFirstOccurrenceOf("://", true, false);
++  const juce::String host = origin.fromFirstOccurrenceOf("://", false, false);
++  const bool onOrigin = modelUrl.startsWithIgnoreCase(origin + "/") ||
++                        (host.startsWithIgnoreCase("www.") &&
++                         modelUrl.startsWithIgnoreCase(scheme + host.substring(4) + "/"));
++  return onOrigin ? "Authorization: Bearer " + token : juce::String();
++}
++
+ std::vector<uint8_t> TONE3000Processor::fetchModelFromUrl(const juce::String& modelUrl) {
+   juce::URL url(modelUrl);
+ 
+@@ -764,17 +781,23 @@ std::vector<uint8_t> TONE3000Processor::fetchModelFromUrl(const juce::String& mo
+     return std::vector<uint8_t>(bytes, bytes + data.getSize());
+   }
+ 
+-  // The TONE3000 API requires a Bearer token on `model_url` requests;
+-  // attach the latest token the UI handed us, if any. Anonymous fetches still
+-  // work for legacy public URLs, so we degrade gracefully when no token is set.
+-  const juce::String token = getAccessToken();
+-  const juce::String authHeader =
+-      token.isNotEmpty() ? juce::String("Authorization: Bearer ") + token
+-                         : juce::String();
++  // The TONE3000 API requires a Bearer token on `model_url` requests. The URL
++  // comes from a preset or project, so the token goes only to our own API
++  // origin; anything else (legacy public storage URLs) is fetched anonymously.
++  juce::String token, apiOrigin;
++  {
++    juce::ScopedLock lock(accessTokenMutex);
++    token = accessToken;
++    apiOrigin = accessTokenOrigin;
++  }
++  const juce::String authHeader = authorizationHeaderFor(modelUrl, token, apiOrigin);
+   if (token.isEmpty()) {
+     // Happens when a restore-time load misses the embedded cache before the
+     // UI has pushed the auth token; the API rejects anonymous model fetches.
+     juce::Logger::writeToLog("[ModelLoader] Fetching model without auth token (may be rejected)");
++  } else if (authHeader.isEmpty()) {
++    juce::Logger::writeToLog("[ModelLoader] Model URL is not on the API origin; fetching without "
++                             "auth token: " + url.getOrigin());
+   }
+ 
+   juce::MemoryBlock memoryBlock;
 diff --git a/plugin/src/StandaloneAudioSettings.cpp b/plugin/src/StandaloneAudioSettings.cpp
 index 3303d27..763e73a 100644
 --- a/plugin/src/StandaloneAudioSettings.cpp
@@ -1122,6 +1415,40 @@ index fd0d1ee..bf4713e 100644
  #endif
  #if !(JUCE_IOS || JUCE_ANDROID)
    if (auto* window = dynamic_cast<juce::DocumentWindow*>(getTopLevelComponent())) {
+diff --git a/plugin/ui/backend/Backend.h b/plugin/ui/backend/Backend.h
+index d12bb0f..c0f7b24 100644
+--- a/plugin/ui/backend/Backend.h
++++ b/plugin/ui/backend/Backend.h
+@@ -130,7 +130,8 @@ public:
+   // Misc
+   virtual juce::String pluginVersion() = 0;
+   virtual juce::String uniqueDeviceId() = 0;
+-  // Bearer token for native model downloads (kept in sync by ToneSession).
++  // Bearer token for native model downloads (kept in sync by ToneSession);
++  // only ever sent to the configured API origin.
+   virtual void setAccessToken(const juce::String& token) = 0;
+   virtual void copyToClipboard(const juce::String& text) = 0;
+   virtual bool copyLogs() = 0;
+diff --git a/plugin/ui/backend/ProcessorBackend.cpp b/plugin/ui/backend/ProcessorBackend.cpp
+index 5ca6fb4..227d44a 100644
+--- a/plugin/ui/backend/ProcessorBackend.cpp
++++ b/plugin/ui/backend/ProcessorBackend.cpp
+@@ -1,5 +1,6 @@
+ #include "ProcessorBackend.h"
+ 
++#include "T3kConfig.h"
+ #include "WindowKeyEvents.h"
+ 
+ namespace t3k::ui {
+@@ -236,7 +237,7 @@ juce::var ProcessorBackend::pollAutoOffset() { return processor_.pollAutoOffset(
+ juce::String ProcessorBackend::pluginVersion() { return JucePlugin_VersionString; }
+ juce::String ProcessorBackend::uniqueDeviceId() { return juce::SystemStats::getUniqueDeviceID(); }
+ void ProcessorBackend::setAccessToken(const juce::String& token) {
+-  processor_.setAccessToken(token);
++  processor_.setAccessToken(token, config::kApiOrigin);
+ }
+ void ProcessorBackend::copyToClipboard(const juce::String& text) {
+   juce::SystemClipboard::copyTextToClipboard(text);
 diff --git a/plugin/ui/core/Design.h b/plugin/ui/core/Design.h
 index 3a2736a..8f928ec 100644
 --- a/plugin/ui/core/Design.h
@@ -1212,6 +1539,70 @@ index fdaf3e7..537dbec 100644
    void setEnabled(bool enabled);
  
    void addListener(Listener* l) { listeners.add(l); }
+diff --git a/plugin/ui/services/Tone3000Client.cpp b/plugin/ui/services/Tone3000Client.cpp
+index a8cd7e6..7571536 100644
+--- a/plugin/ui/services/Tone3000Client.cpp
++++ b/plugin/ui/services/Tone3000Client.cpp
+@@ -77,14 +77,23 @@ void Tone3000Client::refresh(const juce::String& refreshToken) {
+       settleRefresh(Result<juce::String>::ok(result->access));
+       return;
+     }
+-    // Rejected. If another host rotated the pair meanwhile, ours was simply
+-    // stale: theirs is the live one. Otherwise the session is gone.
++    // If another host rotated the pair meanwhile, ours was simply stale:
++    // theirs is the live one.
++    const bool rejected = result.error != "token_refresh_failed";
+     prefs_.sync();
+     if (const auto theirs = tokens(); theirs && theirs->refresh != refreshToken) {
+       if (fresh(*theirs)) settleRefresh(Result<juce::String>::ok(theirs->access));
+-      else refresh(theirs->refresh);  // the waiters stay queued
++      else if (rejected) refresh(theirs->refresh);  // the waiters stay queued
++      else settleRefresh(Result<juce::String>::fail("token_refresh_failed"));
+       return;
+     }
++    // No verdict from the server (offline, 5xx, a proxy page): keep the
++    // session and try again on the next call.
++    if (!rejected) {
++      settleRefresh(Result<juce::String>::fail("token_refresh_failed"));
++      return;
++    }
++    // Rejected: the session is gone.
+     clearTokens();
+     if (onAuthRequired) onAuthRequired();
+     settleRefresh(Result<juce::String>::fail("token_refresh_failed"));
+@@ -169,8 +178,16 @@ void Tone3000Client::postTokenForm(const juce::StringPairArray& form, Reply<Toke
+                                             HttpResponse response) {
+     if (self == nullptr) return;
+     if (!response.ok()) {
+-      const auto err = response.json()["error"].toString();
+-      cb(Result<Tokens>::fail(err.isNotEmpty() ? err : juce::String("token_refresh_failed")));
++      // Only a 4xx with a JSON body is the server's verdict (OAuth `error`,
++      // or Supabase's `error_code`). No response, 5xx, 408, 429 and non-JSON
++      // bodies (a proxy or captive portal) are transport failures.
++      const auto body = response.json();
++      const bool verdict = response.status >= 400 && response.status < 500 && response.status != 408 &&
++                           response.status != 429 && body.isObject();
++      auto err = body["error"].toString();
++      if (err.isEmpty()) err = body["error_code"].toString();
++      if (err.isEmpty()) err = "token_rejected";
++      cb(Result<Tokens>::fail(verdict ? err : juce::String("token_refresh_failed")));
+       return;
+     }
+     if (auto tokens = Tokens::fromTokenResponse(response.json(), self->now()))
+diff --git a/plugin/ui/services/Tone3000Client.h b/plugin/ui/services/Tone3000Client.h
+index 6d58437..922309c 100644
+--- a/plugin/ui/services/Tone3000Client.h
++++ b/plugin/ui/services/Tone3000Client.h
+@@ -64,7 +64,8 @@ public:
+   // copy follows it).
+   std::function<void(const Tokens&)> onTokensUpdated;
+   // The refresh token was rejected (or there was none): the tokens are gone
+-  // and the user has to sign in again.
++  // and the user has to sign in again. A refresh that gets no answer from the
++  // server keeps the tokens and fails with "token_refresh_failed".
+   std::function<void()> onAuthRequired;
+   // Clock, replaceable by tests.
+   std::function<juce::int64()> now = [] { return juce::Time::currentTimeMillis(); };
 diff --git a/plugin/ui/services/UiPrefs.h b/plugin/ui/services/UiPrefs.h
 index fe122c6..307ecec 100644
 --- a/plugin/ui/services/UiPrefs.h
