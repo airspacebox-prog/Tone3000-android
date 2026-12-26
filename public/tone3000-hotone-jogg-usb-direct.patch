@@ -247,6 +247,167 @@ index 57e4086..7165e37 100644
 +    endif()
  endif()
 \ No newline at end of file
+diff --git a/plugin/NeuralAmpModelerCore b/plugin/NeuralAmpModelerCore
+index 1f42f88..a17870c 160000
+--- a/plugin/NeuralAmpModelerCore
++++ b/plugin/NeuralAmpModelerCore
+@@ -1 +1 @@
+-Subproject commit 1f42f88535884450104b8711d7595019afa0495b
++Subproject commit a17870c3b0dfc0a3a49dc053d6f34d6bd2e7a018
+diff --git a/plugin/include/AndroidAudioAffinity.h b/plugin/include/AndroidAudioAffinity.h
+new file mode 100644
+index 0000000..e05be4d
+--- /dev/null
++++ b/plugin/include/AndroidAudioAffinity.h
+@@ -0,0 +1,148 @@
++// Android big.LITTLE core detection, affinity pinning, and thread priority
++// helpers shared by RtWorkerPool and UsbDirectAudioDevice.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <fstream>
++#include <string>
++#include <vector>
++
++#if defined(__ANDROID__) || defined(__linux__)
++#include <pthread.h>
++#include <sched.h>
++#include <sys/resource.h>
++#include <unistd.h>
++#endif
++
++namespace t3k::android_tuning {
++
++struct ThreadTuning {
++  int cpuId = -1;
++  int fastCores = 0;
++  int totalOnline = 0;
++  int niceValue = 0;
++  bool fifoApplied = false;
++  bool affinityApplied = false;
++};
++
++inline int currentCpuId() noexcept {
++#if defined(__ANDROID__) || defined(__linux__)
++  const int cpu = sched_getcpu();
++  return cpu >= 0 ? cpu : -1;
++#else
++  return -1;
++#endif
++}
++
++#if defined(__ANDROID__) || defined(__linux__)
++inline std::vector<int> detectFastCores(int& totalOnlineOut) {
++  const long n = sysconf(_SC_NPROCESSORS_ONLN);
++  const int totalOnline = n > 0 ? static_cast<int>(std::min<long>(n, CPU_SETSIZE)) : 0;
++  totalOnlineOut = totalOnline;
++
++  std::vector<int> allCores;
++  if (totalOnline <= 0) return allCores;
++
++  std::vector<int64_t> maxFreqs(static_cast<size_t>(totalOnline), -1);
++  int64_t highestFreq = -1;
++  for (int i = 0; i < totalOnline; ++i) {
++    allCores.push_back(i);
++    const std::string path =
++        "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq";
++    std::ifstream ifs(path);
++    int64_t freq = -1;
++    if (ifs >> freq && freq > 0) {
++      maxFreqs[static_cast<size_t>(i)] = freq;
++      highestFreq = std::max(highestFreq, freq);
++    }
++  }
++
++  if (highestFreq <= 0) return allCores;
++
++  const int64_t threshold = (highestFreq * 4) / 5;
++  std::vector<int> fast;
++  for (int i = 0; i < totalOnline; ++i) {
++    if (maxFreqs[static_cast<size_t>(i)] >= threshold)
++      fast.push_back(i);
++  }
++  return fast.empty() ? allCores : fast;
++}
++
++inline bool pinCurrentThreadToCores(const std::vector<int>& cores) noexcept {
++  if (cores.empty()) return false;
++  cpu_set_t mask;
++  CPU_ZERO(&mask);
++  int added = 0;
++  for (int cpu : cores) {
++    if (cpu >= 0 && cpu < CPU_SETSIZE) {
++      CPU_SET(cpu, &mask);
++      ++added;
++    }
++  }
++  if (added == 0) return false;
++  return sched_setaffinity(0, sizeof(cpu_set_t), &mask) == 0;
++}
++
++inline int raiseCurrentThreadNice(int targetNice) noexcept {
++  const int candidates[] = {targetNice, -16, -12, -8};
++  for (int n : candidates) {
++    if (n < targetNice) continue;
++    if (setpriority(PRIO_PROCESS, 0, n) == 0)
++      return n;
++  }
++  return getpriority(PRIO_PROCESS, 0);
++}
++#endif
++
++inline int recommendedWorkerCount(int fallbackCount) noexcept {
++#if defined(__ANDROID__) || defined(__linux__)
++  int totalOnline = 0;
++  const auto fastCores = detectFastCores(totalOnline);
++  if (static_cast<int>(fastCores.size()) > 0 && static_cast<int>(fastCores.size()) < totalOnline) {
++    // Reserve one performance core for the audio/USB pump thread.
++    const int fastWorkers = std::max(0, static_cast<int>(fastCores.size()) - 1);
++    return std::min(std::max(0, fallbackCount), fastWorkers);
++  }
++#endif
++  return std::max(0, fallbackCount);
++}
++
++inline ThreadTuning applyPumpThreadTuning() noexcept {
++  ThreadTuning result;
++#if defined(__ANDROID__) || defined(__linux__)
++  const auto fastCores = detectFastCores(result.totalOnline);
++  result.fastCores = static_cast<int>(fastCores.size());
++  result.affinityApplied = pinCurrentThreadToCores(fastCores);
++
++  sched_param sp{};
++  sp.sched_priority = sched_get_priority_max(SCHED_FIFO);
++  if (sp.sched_priority > 0) {
++    // Use a high, non-maximum FIFO priority when permitted by Android/kernel.
++    sp.sched_priority = std::max(sched_get_priority_min(SCHED_FIFO),
++                                 std::min(sp.sched_priority, 80));
++    result.fifoApplied = (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0);
++  }
++  if (!result.fifoApplied)
++    result.niceValue = raiseCurrentThreadNice(-19);
++  else
++    result.niceValue = getpriority(PRIO_PROCESS, 0);
++
++  result.cpuId = currentCpuId();
++#endif
++  return result;
++}
++
++inline ThreadTuning applyWorkerThreadTuning() noexcept {
++  ThreadTuning result;
++#if defined(__ANDROID__) || defined(__linux__)
++  const auto fastCores = detectFastCores(result.totalOnline);
++  result.fastCores = static_cast<int>(fastCores.size());
++  result.affinityApplied = pinCurrentThreadToCores(fastCores);
++  result.niceValue = raiseCurrentThreadNice(-16);
++  result.cpuId = currentCpuId();
++#endif
++  return result;
++}
++
++}  // namespace t3k::android_tuning
 diff --git a/plugin/include/ChainBlock.h b/plugin/include/ChainBlock.h
 index 831529d..39d7edc 100644
 --- a/plugin/include/ChainBlock.h
