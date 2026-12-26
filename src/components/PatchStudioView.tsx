@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.2（+FX UI 調整＋v5.1 編譯修復＋內建 Delay / Reverb＋USB Direct / A2 NEON 基底）：修正 +FX / Delay / Reverb 標籤 UTF-8 編碼（移除 Â / â 亂碼並以 ASCII - 顯示毫秒範圍）、+FX 選單名單文字放大 1.3×（13→17px，列高 34→44px）、擴大 FX 旋鈕外框寬度並啟用 unclipped 繪製（修復 F.Back / Pre-Dly 等標籤左右裁切）、並將角落 +FX 按鈕與圖示放大 1.2×（58×34→70×41 觸控 / 42×24→50×29 桌面）。保留所有 v5.1 GitHub Actions 編譯修復與 build-android.yml 同步設定。'
+                    ? 'Patch v5.3（獨立 Dragonfly Reverb 方塊＋效果器鏈方塊名稱 2× 放大＋v5.2 +FX UI 調整＋v5.1 編譯修復 / USB Direct / A2 NEON 基底）：內嵌官方 Freeverb3 / Dragonfly DSP（Hall、Room、Plate、Early Reflections 四模式，獨立 +FX 選單項目與模式選單，Early Reflections 的 Decay 鈕切換為 8 段 Program 房間反射預設），並將 Delay / Reverb / Dragonfly 效果器鏈方塊左下角名稱文字放大 2×（觸控 13→26px、桌面 10.5→21px，自動適應立體聲小方塊）。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
