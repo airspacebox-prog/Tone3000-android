@@ -179,7 +179,7 @@ index 77a293b..d03fa49 100644
 +    private static native boolean nativeKernelDriverBound(int fd, int acInterface);
  }
 diff --git a/plugin/CMakeLists.txt b/plugin/CMakeLists.txt
-index 57e4086..b7a6e1e 100644
+index 57e4086..7165e37 100644
 --- a/plugin/CMakeLists.txt
 +++ b/plugin/CMakeLists.txt
 @@ -118,6 +118,11 @@ endforeach()
@@ -227,7 +227,17 @@ index 57e4086..b7a6e1e 100644
  target_compile_options(NAM PRIVATE -fPIC)
  # Hidden visibility, matching what JUCE sets on the plugin targets (NAM is a
  # separate target and gets none of that). Left visible, GCC exports the
-@@ -757,4 +775,8 @@ if (T3K_ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+@@ -445,7 +463,9 @@ target_sources(${PROJECT_NAME}
+         src/ProcessorState.cpp
+         src/ProcessorModelLoader.cpp
+         include/ChainDomain.h
++        include/DelayEngine.h
+         include/NamEngine.h
++        include/ReverbEngine.h
+         src/NamEngine.cpp
+         include/TunerDetector.h
+         src/TunerDetector.cpp
+@@ -757,4 +777,8 @@ if (T3K_ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Debug")
          target_compile_options(NAM PRIVATE -O3)
          target_link_libraries(NAM PRIVATE t3k_debug_o3)
      endif()
@@ -420,6 +430,338 @@ index 0000000..a6aba2c
 +#endif
 +
 +}  // namespace t3k::android_tuning
+diff --git a/plugin/include/ChainBlock.h b/plugin/include/ChainBlock.h
+index 831529d..39d7edc 100644
+--- a/plugin/include/ChainBlock.h
++++ b/plugin/include/ChainBlock.h
+@@ -10,14 +10,18 @@
+ #include "BlockEq.h"
+ #include "BlockSpectrum.h"
+ #include "ChainOversampler.h"
++#include "DelayEngine.h"
+ #include "NamEngine.h"
++#include "ReverbEngine.h"
+ 
+ // Chain block types
+-enum class ChainBlockType { NAM, IR, INSERT };
++enum class ChainBlockType { NAM, IR, DELAY, REVERB, INSERT };
+ 
+ inline juce::String chainBlockTypeToString(ChainBlockType type) {
+   switch (type) {
+     case ChainBlockType::NAM: return "nam";
++    case ChainBlockType::DELAY: return "delay";
++    case ChainBlockType::REVERB: return "reverb";
+     case ChainBlockType::INSERT: return "insert";
+     case ChainBlockType::IR: break;
+   }
+@@ -26,6 +30,8 @@ inline juce::String chainBlockTypeToString(ChainBlockType type) {
+ 
+ inline ChainBlockType chainBlockTypeFromString(const juce::String& s) {
+   if (s == "nam") return ChainBlockType::NAM;
++  if (s == "delay") return ChainBlockType::DELAY;
++  if (s == "reverb") return ChainBlockType::REVERB;
+   if (s == "insert") return ChainBlockType::INSERT;
+   return ChainBlockType::IR;
+ }
+@@ -256,6 +262,24 @@ struct ChainBlock {
+   float mixNormalized{1.0f};  // 0 = dry, 1 = wet
+   juce::LinearSmoothedValue<float> mixSmoother;
+ 
++  // Built-in Delay / Reverb engines and pedal controls
++  std::unique_ptr<t3k::DelayEngine> delayEngine;
++  std::unique_ptr<t3k::ReverbEngine> reverbEngine;
++  ChainOversampler fxBaseRateIsland;
++  juce::LinearSmoothedValue<float> fxDryShareSmoother;
++  bool trailsEnabled{true};
++  int fxModel{0};
++  float fxTime{0.46f};
++  float fxFeedback{0.38f};
++  float fxTone{0.55f};
++  bool fxModEnabled{false};
++  float fxModDepth{0.45f};
++  bool smoothersInitialized{false};
++
++  bool isBuiltinFx() const noexcept {
++    return type == ChainBlockType::DELAY || type == ChainBlockType::REVERB;
++  }
++
+   // Per-block meter levels (dB, -60 floor). Written by the audio thread every
+   // block, read by the UI via getMeterLevels(). Input is measured post
+   // input-gain (what the model actually receives), output post mix + Out
+diff --git a/plugin/include/DelayEngine.h b/plugin/include/DelayEngine.h
+new file mode 100644
+index 0000000..da39e61
+--- /dev/null
++++ b/plugin/include/DelayEngine.h
+@@ -0,0 +1,268 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++namespace t3k {
++
++// Self-contained, zero-dependency C++17 delay engine modeling:
++//   Model::Dd3        — Boss DD-3 Digital Delay (12..800 ms, crisp digital repeats)
++//   Model::CarbonCopy — MXR Carbon Copy Analog BBD Delay (20..600 ms, 3-pole dark LPF + BBD sat + Mod)
++class DelayEngine {
++public:
++  enum class Model { Dd3 = 0, CarbonCopy = 1 };
++
++  void prepare(double sampleRate, int maxBlockSize) {
++    (void)maxBlockSize;
++    sampleRate_ = sampleRate > 1000.0 ? sampleRate : 48000.0;
++    // Allow up to ~950 ms at up to 96 kHz safety margin even if called above base rate
++    const int maxSamples = static_cast<int>(std::ceil(sampleRate_ * 0.96)) + 16;
++    bufferSize_ = 1;
++    while (bufferSize_ < maxSamples)
++      bufferSize_ <<= 1;
++    bufferMask_ = bufferSize_ - 1;
++
++    delayL_.assign(static_cast<size_t>(bufferSize_), 0.0f);
++    delayR_.assign(static_cast<size_t>(bufferSize_), 0.0f);
++
++    const float sr = static_cast<float>(sampleRate_);
++    // 12 ms input gate ramp, 22 ms delay-time slew (classic smooth analog pitch bend)
++    inputGateCoeff_ = 1.0f - std::exp(-1.0f / (0.012f * sr));
++    delaySlewCoeff_ = 1.0f - std::exp(-1.0f / (0.022f * sr));
++    paramCoeff_ = 1.0f - std::exp(-1.0f / (0.015f * sr));
++    dcCoeff_ = 1.0f - (2.0f * kPi * 28.0f / sr);
++    lfoInc_ = (2.0f * kPi * 0.85f) / sr;
++    reset();
++  }
++
++  void reset() {
++    std::fill(delayL_.begin(), delayL_.end(), 0.0f);
++    std::fill(delayR_.begin(), delayR_.end(), 0.0f);
++    writePos_ = 0;
++    for (int ch = 0; ch < 2; ++ch) {
++      lp1_[ch] = 0.0f;
++      lp2_[ch] = 0.0f;
++      lp3_[ch] = 0.0f;
++      dcX1_[ch] = 0.0f;
++      dcY1_[ch] = 0.0f;
++    }
++    smoothedInputSend_ = 0.0f;
++    smoothedDelaySamples_ = targetDelaySamples();
++    smoothedFeedback_ = feedbackTarget();
++    smoothedToneAlpha_ = toneAlphaTarget();
++    smoothedModDepth_ = 0.0f;
++    lfoPhase_ = 0.0f;
++    tailEnv_ = 0.0f;
++    pendingAudioSamples_ = 0;
++    silentFrames_ = 0;
++    tailActive_ = false;
++  }
++
++  void setModel(Model m) noexcept { model_ = m; }
++  void setTimeNormalized(float v) noexcept { timeNorm_ = clamp01(v); }
++  void setFeedbackNormalized(float v) noexcept { feedbackNorm_ = clamp01(v); }
++  void setToneNormalized(float v) noexcept { toneNorm_ = clamp01(v); }
++  void setModEnabled(bool enabled) noexcept { modEnabled_ = enabled; }
++  void setModDepthNormalized(float v) noexcept { modDepthNorm_ = clamp01(v); }
++
++  bool isTailActive() const noexcept { return tailActive_; }
++
++  void process(float* left, float* right, int numSamples, bool inputActive) noexcept {
++    if (bufferSize_ <= 0 || numSamples <= 0 || left == nullptr)
++      return;
++
++    // Sleep optimization: once completely faded out and bypassed, output zeros cleanly.
++    if (!inputActive && !tailActive_) {
++      std::fill_n(left, numSamples, 0.0f);
++      if (right != nullptr)
++        std::fill_n(right, numSamples, 0.0f);
++      return;
++    }
++
++    const bool isBbd = (model_ == Model::CarbonCopy);
++    const float targetInput = inputActive ? 1.0f : 0.0f;
++    const float targetDelay = targetDelaySamples();
++    const float targetFb = feedbackTarget();
++    const float targetToneAlpha = toneAlphaTarget();
++    const float targetModSamples =
++        modEnabled_ ? (modDepthNorm_ * (isBbd ? 0.0028f : 0.0014f) * static_cast<float>(sampleRate_))
++                    : 0.0f;
++
++    // Wake from idle immediately on sample 0 so first attack transient is never swallowed
++    // and idle Time changes don't pitch-bend the first note.
++    if (inputActive && !tailActive_) {
++      smoothedInputSend_ = 1.0f;
++      smoothedDelaySamples_ = targetDelay;
++      smoothedFeedback_ = targetFb;
++      smoothedToneAlpha_ = targetToneAlpha;
++      smoothedModDepth_ = targetModSamples;
++    }
++    const bool stereo = (right != nullptr);
++
++    float blockPeak = 0.0f;
++    float inPeak = 0.0f;
++    for (int i = 0; i < numSamples; ++i) {
++      smoothedInputSend_ += (targetInput - smoothedInputSend_) * inputGateCoeff_;
++      smoothedDelaySamples_ += (targetDelay - smoothedDelaySamples_) * delaySlewCoeff_;
++      smoothedFeedback_ += (targetFb - smoothedFeedback_) * paramCoeff_;
++      smoothedToneAlpha_ += (targetToneAlpha - smoothedToneAlpha_) * paramCoeff_;
++      smoothedModDepth_ += (targetModSamples - smoothedModDepth_) * paramCoeff_;
++
++      const float lfoL = std::sin(lfoPhase_);
++      const float lfoR = std::cos(lfoPhase_);
++      lfoPhase_ += lfoInc_;
++      if (lfoPhase_ >= 2.0f * kPi)
++        lfoPhase_ -= 2.0f * kPi;
++
++      const float tapL = std::max(4.0f, smoothedDelaySamples_ + smoothedModDepth_ * lfoL);
++      const float tapR = std::max(4.0f, smoothedDelaySamples_ + smoothedModDepth_ * (stereo ? lfoR : lfoL));
++
++      const float inL = left[i] * smoothedInputSend_;
++      const float inR = (stereo ? right[i] : left[i]) * smoothedInputSend_;
++      inPeak = std::max(inPeak, std::max(std::abs(inL), std::abs(inR)));
++
++      float wetL = readHermite(delayL_.data(), tapL);
++      float wetR = stereo ? readHermite(delayR_.data(), tapR) : wetL;
++
++      auto filterFeedback = [this, isBbd](float sample, int ch) -> float {
++        // 28 Hz DC blocker
++        const float hp = sample - dcX1_[ch] + dcCoeff_ * dcY1_[ch];
++        dcX1_[ch] = sample;
++        dcY1_[ch] = hp;
++
++        // 1-pole or 3-pole cascade LPF
++        lp1_[ch] += smoothedToneAlpha_ * (hp - lp1_[ch]);
++        float out = lp1_[ch];
++        if (isBbd) {
++          lp2_[ch] += smoothedToneAlpha_ * (out - lp2_[ch]);
++          lp3_[ch] += smoothedToneAlpha_ * (lp2_[ch] - lp3_[ch]);
++          // Subtle BBD compander soft saturation
++          out = std::tanh(lp3_[ch] * 1.18f) * 0.88f;
++        }
++        return out;
++      };
++
++      const float fbL = filterFeedback(wetL, 0);
++      const float fbR = stereo ? filterFeedback(wetR, 1) : fbL;
++
++      // Subtle analog self-limiting above 0.85 feedback so repeats stay musical
++      const float writeL = std::tanh((inL + fbL * smoothedFeedback_) * 0.92f) * 1.05f;
++      const float writeR = stereo ? (std::tanh((inR + fbR * smoothedFeedback_) * 0.92f) * 1.05f) : writeL;
++
++      delayL_[static_cast<size_t>(writePos_)] = flushDenormal(writeL);
++      delayR_[static_cast<size_t>(writePos_)] = flushDenormal(writeR);
++      writePos_ = (writePos_ + 1) & bufferMask_;
++
++      left[i] = flushDenormal(wetL);
++      blockPeak = std::max(blockPeak, std::abs(left[i]));
++      if (stereo) {
++        right[i] = flushDenormal(wetR);
++        blockPeak = std::max(blockPeak, std::abs(right[i]));
++      }
++    }
++
++    if (inPeak > 1e-6f) {
++      pendingAudioSamples_ = static_cast<int>(std::max(smoothedDelaySamples_, targetDelay)) +
++                             static_cast<int>(sampleRate_ * 0.35);
++      silentFrames_ = 0;
++      tailActive_ = true;
++    }
++    if (blockPeak > 2.5e-5f) {
++      tailEnv_ = std::max(tailEnv_, blockPeak);
++      silentFrames_ = 0;
++      tailActive_ = true;
++    } else if (tailActive_) {
++      if (pendingAudioSamples_ > 0) {
++        pendingAudioSamples_ = std::max(0, pendingAudioSamples_ - numSamples);
++      } else {
++        silentFrames_ += numSamples;
++        if (silentFrames_ >= static_cast<int>(sampleRate_ * 0.20)) {
++          reset();
++        }
++      }
++    }
++  }
++
++private:
++  static constexpr float kPi = 3.14159265358979323846f;
++
++  static float clamp01(float v) noexcept { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
++  static float flushDenormal(float x) noexcept { return std::abs(x) < 1e-20f ? 0.0f : x; }
++
++  float targetDelaySamples() const noexcept {
++    const float ms = (model_ == Model::CarbonCopy)
++                         ? (20.0f * std::pow(600.0f / 20.0f, timeNorm_))
++                         : (12.0f * std::pow(800.0f / 12.0f, timeNorm_));
++    return ms * 0.001f * static_cast<float>(sampleRate_);
++  }
++
++  float feedbackTarget() const noexcept {
++    // Up to 0.94 feedback: runaway dub echoes possible at max without digital clipping
++    return 0.05f + 0.89f * std::pow(feedbackNorm_, 0.85f);
++  }
++
++  float toneAlphaTarget() const noexcept {
++    const float cutoffHz = (model_ == Model::CarbonCopy)
++                               ? (950.0f * std::pow(4800.0f / 950.0f, toneNorm_))
++                               : (3200.0f * std::pow(16000.0f / 3200.0f, toneNorm_));
++    const float w = 2.0f * kPi * std::min(cutoffHz, static_cast<float>(sampleRate_) * 0.42f) /
++                    static_cast<float>(sampleRate_);
++    return std::clamp(w / (1.0f + w), 0.02f, 0.98f);
++  }
++
++  float readHermite(const float* buf, float delaySamples) const noexcept {
++    const float readPos = static_cast<float>(writePos_) - delaySamples;
++    const int idx1 = static_cast<int>(std::floor(readPos));
++    const float frac = readPos - static_cast<float>(idx1);
++
++    const float y0 = buf[(idx1 - 1) & bufferMask_];
++    const float y1 = buf[idx1 & bufferMask_];
++    const float y2 = buf[(idx1 + 1) & bufferMask_];
++    const float y3 = buf[(idx1 + 2) & bufferMask_];
++
++    const float c0 = y1;
++    const float c1 = 0.5f * (y2 - y0);
++    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
++    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
++    return ((c3 * frac + c2) * frac + c1) * frac + c0;
++  }
++
++  Model model_{Model::Dd3};
++  double sampleRate_{48000.0};
++  int bufferSize_{0};
++  int bufferMask_{0};
++  int writePos_{0};
++
++  std::vector<float> delayL_, delayR_;
++
++  float timeNorm_{0.46f};
++  float feedbackNorm_{0.38f};
++  float toneNorm_{0.55f};
++  bool modEnabled_{false};
++  float modDepthNorm_{0.40f};
++
++  float inputGateCoeff_{0.002f};
++  float delaySlewCoeff_{0.001f};
++  float paramCoeff_{0.0015f};
++  float dcCoeff_{0.996f};
++  float lfoInc_{0.0001f};
++
++  float smoothedInputSend_{0.0f};
++  float smoothedDelaySamples_{16000.0f};
++  float smoothedFeedback_{0.35f};
++  float smoothedToneAlpha_{0.5f};
++  float smoothedModDepth_{0.0f};
++  float lfoPhase_{0.0f};
++
++  std::array<float, 2> lp1_{}, lp2_{}, lp3_{};
++  std::array<float, 2> dcX1_{}, dcY1_{};
++
++  float tailEnv_{0.0f};
++  int pendingAudioSamples_{0};
++  int silentFrames_{0};
++  bool tailActive_{false};
++};
++
++}  // namespace t3k
 diff --git a/plugin/include/NamEngine.h b/plugin/include/NamEngine.h
 index cd691c9..8f63b68 100644
 --- a/plugin/include/NamEngine.h
@@ -441,10 +783,19 @@ index cd691c9..8f63b68 100644
        config, laid out voice-major: `voices` groups of `phases` instances,
        where `phases` is 1 or `oversampleFactor`. One phase runs at the full
 diff --git a/plugin/include/Processor.h b/plugin/include/Processor.h
-index c2644a6..691e398 100644
+index c2644a6..288aaaa 100644
 --- a/plugin/include/Processor.h
 +++ b/plugin/include/Processor.h
-@@ -216,11 +216,18 @@ public:
+@@ -84,6 +84,8 @@ public:
+   // stale (undone away mid-flow), the active lane's first insert is used.
+   std::string loadTone(const juce::String& toneJsonString,
+                        const std::string& targetInsertId = {});
++  std::string addBuiltinEffect(const juce::String& effectKind, int model = 0,
++                               const std::string& targetInsertId = {});
+   // Load dropped local files (`files` = [{ name, data }], base64 bytes; one
+   // entry for a single file, many for a folder) as one tone block, one model
+   // per file. `targetInsertId` is either an insert slot (adds, consuming
+@@ -216,11 +218,18 @@ public:
    // (empty clipboard, or the right lane while mono).
    std::string pasteChainBlock(const juce::String& side, int index);
  
@@ -466,7 +817,15 @@ index c2644a6..691e398 100644
    
    // Background loading (called by thread pool jobs)
    void loadToneInBackground(const std::string& blockId, int firstModelId,
-@@ -1068,9 +1075,11 @@ private:
+@@ -747,6 +756,7 @@ private:
+   // freq × factor (issue #212). Resets the filters' state and the analyzer's
+   // history. Caller holds chainMutex.
+   void prepareBlockForChainRate(ChainBlock& block);
++  void ensureBuiltinFxPrepared(ChainBlock& block);
+ 
+   // Recompute the longest loaded IR across both lanes into irTailBaseSamples
+   // (base-rate samples; IRs always convolve at the base rate, see
+@@ -1068,9 +1078,11 @@ private:
      return false;
    }
  
@@ -480,6 +839,542 @@ index c2644a6..691e398 100644
    mutable juce::CriticalSection accessTokenMutex;
    
    // Thread pool for background model loading
+diff --git a/plugin/include/ReverbEngine.h b/plugin/include/ReverbEngine.h
+new file mode 100644
+index 0000000..2d87273
+--- /dev/null
++++ b/plugin/include/ReverbEngine.h
+@@ -0,0 +1,530 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++namespace t3k {
++
++// Self-contained, zero-dependency C++17 reverb engine modeling:
++//   0: HolyGrailSpring  — EHX Holy Grail Max (Spring mode: metallic spring chirp + tank)
++//   1: HolyGrailHall    — EHX Holy Grail Max (Hall mode: lush Dattorro Figure-8 space)
++//   2: HolyGrailPlate   — EHX Holy Grail Max (Plate mode: dense smooth studio plate)
++//   3: HolyGrailReverse — EHX Holy Grail Max (Reverse mode: dual-window equal-power swell)
++//   4: BossFrv1         — Boss FRV-1 '63 Fender Reverb (tube Dwell + 8-stage dispersive drip + Fender Tone)
++class ReverbEngine {
++public:
++  enum class Model {
++    HolyGrailSpring = 0,
++    HolyGrailHall = 1,
++    HolyGrailPlate = 2,
++    HolyGrailReverse = 3,
++    BossFrv1 = 4,
++  };
++
++  static Model modelFromIndex(int idx) noexcept {
++    switch (idx) {
++      case 0: return Model::HolyGrailSpring;
++      case 1: return Model::HolyGrailHall;
++      case 2: return Model::HolyGrailPlate;
++      case 3: return Model::HolyGrailReverse;
++      case 4: return Model::BossFrv1;
++      default: return Model::HolyGrailSpring;
++    }
++  }
++
++  void prepare(double sampleRate, int maxBlockSize) {
++    (void)maxBlockSize;
++    sampleRate_ = sampleRate > 1000.0 ? sampleRate : 48000.0;
++    const double scale = sampleRate_ / 29761.0;  // Dattorro reference sample rate
++
++    auto sz = [scale](int refSamples) -> int {
++      return std::max(16, static_cast<int>(std::ceil(refSamples * scale)) + 64);
++    };
++
++    preDelay_.resize(static_cast<size_t>(std::ceil(sampleRate_ * 0.12)) + 16, 0.0f);
++
++    // Input diffuser 4-stage allpass chain
++    inAp_[0].resize(sz(142));
++    inAp_[1].resize(sz(107));
++    inAp_[2].resize(sz(379));
++    inAp_[3].resize(sz(277));
++
++    // Figure-8 tank A & B
++    modApL_.resize(sz(672) + 64);
++    modApR_.resize(sz(908) + 64);
++    tankDelayL1_.resize(sz(4453) + 64);
++    tankDelayR1_.resize(sz(4217) + 64);
++    tankApL_.resize(sz(1800) + 64);
++    tankApR_.resize(sz(2656) + 64);
++    tankDelayL2_.resize(sz(3720) + 64);
++    tankDelayR2_.resize(sz(3163) + 64);
++
++    // Base Dattorro loop lengths scaled to active sample rate
++    scaleLen_ = scale;
++
++    // 8-stage dispersive spring allpass chirp cascade (for Spring & FRV-1)
++    static constexpr int kSpringChirpBase[8] = {19, 23, 29, 31, 37, 41, 43, 47};
++    for (int i = 0; i < 8; ++i) {
++      const int len = std::max(8, static_cast<int>(std::lround(kSpringChirpBase[i] * (sampleRate_ / 48000.0))));
++      springAp_[i].resize(len);
++    }
++
++    // Reverse swell buffer (up to 720 ms at active rate)
++    const int revCap = static_cast<int>(std::ceil(sampleRate_ * 0.75)) + 64;
++    revBuf_.resize(static_cast<size_t>(revCap), 0.0f);
++
++    const float sr = static_cast<float>(sampleRate_);
++    inputGateCoeff_ = 1.0f - std::exp(-1.0f / (0.012f * sr));
++    dcCoeff_ = 1.0f - (2.0f * kPi * 28.0f / sr);
++    lfoInc_ = (2.0f * kPi * 0.72f) / sr;
++    reset();
++  }
++
++  void reset() {
++    std::fill(preDelay_.begin(), preDelay_.end(), 0.0f);
++    preWrite_ = 0;
++    for (auto& ap : inAp_) ap.clear();
++    modApL_.clear();
++    modApR_.clear();
++    tankDelayL1_.clear();
++    tankDelayR1_.clear();
++    tankApL_.clear();
++    tankApR_.clear();
++    tankDelayL2_.clear();
++    tankDelayR2_.clear();
++    for (auto& ap : springAp_) ap.clear();
++    std::fill(revBuf_.begin(), revBuf_.end(), 0.0f);
++    revWrite_ = 0;
++    revPhaseA_ = 0.0f;
++    revPhaseB_ = 0.5f;
++    revFbState_ = 0.0f;
++
++    tankStateL_ = 0.0f;
++    tankStateR_ = 0.0f;
++    dampL_ = 0.0f;
++    dampR_ = 0.0f;
++    tankDcX_[0] = tankDcX_[1] = 0.0f;
++    tankDcY_[0] = tankDcY_[1] = 0.0f;
++    outLp_[0] = outLp_[1] = 0.0f;
++    lfoPhase_ = 0.0f;
++    smoothedInputSend_ = 0.0f;
++    tailEnv_ = 0.0f;
++    pendingAudioSamples_ = 0;
++    silentFrames_ = 0;
++    tailActive_ = false;
++  }
++
++  void setModel(Model m) noexcept {
++    if (model_ != m) {
++      // Switching into/out of Reverse resets reverse buffer phase cleanly
++      if (model_ == Model::HolyGrailReverse || m == Model::HolyGrailReverse) {
++        std::fill(revBuf_.begin(), revBuf_.end(), 0.0f);
++        revFbState_ = 0.0f;
++      }
++      model_ = m;
++    }
++  }
++  void setTimeNormalized(float v) noexcept { timeNorm_ = clamp01(v); }
++  void setDecayNormalized(float v) noexcept { decayNorm_ = clamp01(v); }
++  void setToneNormalized(float v) noexcept { toneNorm_ = clamp01(v); }
++  void setModEnabled(bool enabled) noexcept { modEnabled_ = enabled; }
++  void setModDepthNormalized(float v) noexcept { modDepthNorm_ = clamp01(v); }
++
++  bool isTailActive() const noexcept { return tailActive_; }
++
++  void process(float* left, float* right, int numSamples, bool inputActive) noexcept {
++    if (numSamples <= 0 || left == nullptr || preDelay_.empty())
++      return;
++
++    if (!inputActive && !tailActive_) {
++      std::fill_n(left, numSamples, 0.0f);
++      if (right != nullptr)
++        std::fill_n(right, numSamples, 0.0f);
++      return;
++    }
++
++    if (inputActive && !tailActive_)
++      smoothedInputSend_ = 1.0f;
++
++    const float targetInput = inputActive ? 1.0f : 0.0f;
++    const bool stereo = (right != nullptr);
++
++    float inPeak = 0.0f;
++    for (int i = 0; i < numSamples; ++i) {
++      inPeak = std::max(inPeak, std::abs(left[i]));
++      if (stereo)
++        inPeak = std::max(inPeak, std::abs(right[i]));
++    }
++    if (!inputActive)
++      inPeak *= smoothedInputSend_;
++
++    float blockPeak = 0.0f;
++    if (model_ == Model::HolyGrailReverse) {
++      blockPeak = processReverse(left, right, numSamples, targetInput);
++    } else if (model_ == Model::BossFrv1 || model_ == Model::HolyGrailSpring) {
++      blockPeak = processSpring(left, right, numSamples, targetInput, model_ == Model::BossFrv1);
++    } else {
++      blockPeak = processDattorro(left, right, numSamples, targetInput, model_ == Model::HolyGrailHall);
++    }
++
++    if (inPeak > 1e-6f) {
++      pendingAudioSamples_ = static_cast<int>(sampleRate_ * (model_ == Model::HolyGrailReverse ? 0.80 : 0.35));
++      silentFrames_ = 0;
++      tailActive_ = true;
++    }
++    if (blockPeak > 2.5e-5f) {
++      tailEnv_ = std::max(tailEnv_, blockPeak);
++      silentFrames_ = 0;
++      tailActive_ = true;
++    } else if (tailActive_) {
++      if (pendingAudioSamples_ > 0) {
++        pendingAudioSamples_ = std::max(0, pendingAudioSamples_ - numSamples);
++      } else {
++        silentFrames_ += numSamples;
++        if (silentFrames_ >= static_cast<int>(sampleRate_ * 0.25)) {
++          reset();
++        }
++      }
++    }
++  }
++
++private:
++  static constexpr float kPi = 3.14159265358979323846f;
++  static float clamp01(float v) noexcept { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
++  static float flushDenormal(float x) noexcept { return std::abs(x) < 1e-20f ? 0.0f : x; }
++
++  struct DelayLine {
++    std::vector<float> buf;
++    int pos = 0;
++    void resize(int n) {
++      buf.assign(static_cast<size_t>(std::max(1, n)), 0.0f);
++      pos = 0;
++    }
++    void clear() {
++      std::fill(buf.begin(), buf.end(), 0.0f);
++      pos = 0;
++    }
++    float read(int delaySamples) const noexcept {
++      const int n = static_cast<int>(buf.size());
++      int idx = pos - std::clamp(delaySamples, 1, std::max(1, n - 1));
++      if (idx < 0)
++        idx += n;
++      return buf[static_cast<size_t>(idx)];
++    }
++    float readLinear(float delaySamples) const noexcept {
++      const int n = static_cast<int>(buf.size());
++      const float d = std::clamp(delaySamples, 1.0f, static_cast<float>(std::max(2, n - 2)));
++      const int d0 = static_cast<int>(d);
++      const float frac = d - static_cast<float>(d0);
++      int idx0 = pos - d0;
++      if (idx0 < 0) idx0 += n;
++      int idx1 = idx0 - 1;
++      if (idx1 < 0) idx1 += n;
++      return buf[static_cast<size_t>(idx0)] * (1.0f - frac) + buf[static_cast<size_t>(idx1)] * frac;
++    }
++    void write(float x) noexcept {
++      buf[static_cast<size_t>(pos)] = std::abs(x) < 1e-20f ? 0.0f : x;
++      if (++pos >= static_cast<int>(buf.size()))
++        pos = 0;
++    }
++    float allpass(float in, float gain, float delaySamples) noexcept {
++      const float delayed = readLinear(delaySamples);
++      const float v = in - gain * delayed;
++      write(v);
++      return delayed + gain * v;
++    }
++    float allpassFixed(float in, float gain) noexcept {
++      const int n = static_cast<int>(buf.size());
++      const float delayed = buf[static_cast<size_t>(pos)];
++      const float v = in - gain * delayed;
++      buf[static_cast<size_t>(pos)] = std::abs(v) < 1e-20f ? 0.0f : v;
++      if (++pos >= n)
++        pos = 0;
++      return delayed + gain * v;
++    }
++  };
++
++  float tankDcBlock(float x, int ch) noexcept {
++    const float y = x - tankDcX_[ch] + dcCoeff_ * tankDcY_[ch];
++    tankDcX_[ch] = x;
++    tankDcY_[ch] = std::abs(y) < 1e-20f ? 0.0f : y;
++    return tankDcY_[ch];
++  }
++
++  float processDattorro(float* left, float* right, int numSamples, float targetInput, bool isHall) noexcept {
++    const bool stereo = (right != nullptr);
++    const float preMs = (isHall ? 80.0f : 50.0f) * timeNorm_;
++    const int preSamples = std::clamp(static_cast<int>(preMs * 0.001f * sampleRate_), 1,
++                                      static_cast<int>(preDelay_.size()) - 2);
++    const float decay = isHall ? (0.42f + 0.50f * std::pow(decayNorm_, 0.72f))
++                               : (0.35f + 0.54f * std::pow(decayNorm_, 0.75f));
++    const float dampAlpha = 0.14f + 0.72f * toneNorm_;  // higher = brighter open highs
++    const float modExcursion = modEnabled_ ? (modDepthNorm_ * (isHall ? 14.0f : 8.0f) * static_cast<float>(scaleLen_)) : 0.0f;
++    const float tankScale = isHall ? 1.0f : 0.68f;
++
++    const float apLen0 = 142.0f * static_cast<float>(scaleLen_);
++    const float apLen1 = 107.0f * static_cast<float>(scaleLen_);
++    const float apLen2 = 379.0f * static_cast<float>(scaleLen_);
++    const float apLen3 = 277.0f * static_cast<float>(scaleLen_);
++
++    const float modBaseL = 672.0f * static_cast<float>(scaleLen_) * tankScale;
++    const float modBaseR = 908.0f * static_cast<float>(scaleLen_) * tankScale;
++    const int dL1 = std::max(8, static_cast<int>(4453.0 * scaleLen_ * tankScale));
++    const int dR1 = std::max(8, static_cast<int>(4217.0 * scaleLen_ * tankScale));
++    const float apTankL = 1800.0f * static_cast<float>(scaleLen_) * tankScale;
++    const float apTankR = 2656.0f * static_cast<float>(scaleLen_) * tankScale;
++    const int dL2 = std::max(8, static_cast<int>(3720.0 * scaleLen_ * tankScale));
++    const int dR2 = std::max(8, static_cast<int>(3163.0 * scaleLen_ * tankScale));
++
++    float peak = 0.0f;
++    const int preSz = static_cast<int>(preDelay_.size());
++
++    for (int i = 0; i < numSamples; ++i) {
++      smoothedInputSend_ += (targetInput - smoothedInputSend_) * inputGateCoeff_;
++
++      const float monoIn = (stereo ? 0.5f * (left[i] + right[i]) : left[i]) * smoothedInputSend_;
++      preDelay_[static_cast<size_t>(preWrite_)] = monoIn;
++      int preRead = preWrite_ - preSamples;
++      if (preRead < 0) preRead += preSz;
++      const float preOut = preDelay_[static_cast<size_t>(preRead)];
++      if (++preWrite_ >= preSz) preWrite_ = 0;
++
++      // 4-stage input diffusion
++      float diff = inAp_[0].allpass(preOut, 0.75f, apLen0);
++      diff = inAp_[1].allpass(diff, 0.75f, apLen1);
++      diff = inAp_[2].allpass(diff, 0.625f, apLen2);
++      diff = inAp_[3].allpass(diff, 0.625f, apLen3);
++
++      const float lfoSin = std::sin(lfoPhase_);
++      const float lfoCos = std::cos(lfoPhase_);
++      lfoPhase_ += lfoInc_;
++      if (lfoPhase_ >= 2.0f * kPi) lfoPhase_ -= 2.0f * kPi;
++
++      // Cross-coupled Figure-8 tank
++      float a = diff + decay * tankStateR_;
++      a = modApL_.allpass(a, 0.70f, modBaseL + modExcursion * lfoSin);
++      tankDelayL1_.write(a);
++      const float d1L = tankDelayL1_.read(dL1);
++      dampL_ += dampAlpha * (d1L - dampL_);
++      float decL = tankDcBlock(dampL_, 0) * decay;
++      decL = tankApL_.allpass(decL, -0.50f, apTankL);
++      tankDelayL2_.write(decL);
++      tankStateL_ = tankDelayL2_.read(dL2);
++
++      float b = diff + decay * tankStateL_;
++      b = modApR_.allpass(b, 0.70f, modBaseR + modExcursion * lfoCos);
++      tankDelayR1_.write(b);
++      const float d1R = tankDelayR1_.read(dR1);
++      dampR_ += dampAlpha * (d1R - dampR_);
++      float decR = tankDcBlock(dampR_, 1) * decay;
++      decR = tankApR_.allpass(decR, -0.50f, apTankR);
++      tankDelayR2_.write(decR);
++      tankStateR_ = tankDelayR2_.read(dR2);
++
++      // Classic Dattorro 7-tap stereo output matrix
++      const float sc = static_cast<float>(scaleLen_) * tankScale;
++      float outL = 0.60f * (
++          tankDelayR1_.read(static_cast<int>(266 * sc)) +
++          tankDelayR1_.read(static_cast<int>(2974 * sc)) -
++          tankApR_.read(static_cast<int>(1913 * sc)) +
++          tankDelayR2_.read(static_cast<int>(1996 * sc)) -
++          tankDelayL1_.read(static_cast<int>(1990 * sc)) -
++          tankApL_.read(static_cast<int>(187 * sc)) -
++          tankDelayL2_.read(static_cast<int>(1066 * sc)));
++      float outR = 0.60f * (
++          tankDelayL1_.read(static_cast<int>(353 * sc)) +
++          tankDelayL1_.read(static_cast<int>(3627 * sc)) -
++          tankApL_.read(static_cast<int>(1228 * sc)) +
++          tankDelayL2_.read(static_cast<int>(2673 * sc)) -
++          tankDelayR1_.read(static_cast<int>(2111 * sc)) -
++          tankApR_.read(static_cast<int>(335 * sc)) -
++          tankDelayR2_.read(static_cast<int>(121 * sc)));
++
++      outL = flushDenormal(outL);
++      outR = flushDenormal(outR);
++      left[i] = outL;
++      peak = std::max(peak, std::abs(outL));
++      if (stereo) {
++        right[i] = outR;
++        peak = std::max(peak, std::abs(outR));
++      }
++    }
++    return peak;
++  }
++
++  float processSpring(float* left, float* right, int numSamples, float targetInput, bool isFrv1) noexcept {
++    const bool stereo = (right != nullptr);
++    // For FRV-1: timeNorm_ = Dwell (spring tube driver saturation & send), decayNorm_ = Mixer/Decay,
++    // toneNorm_ = classic Fender tilt/chirp sparkle
++    // For Holy Grail Spring: timeNorm_ = subtle pre-splash, decayNorm_ = spring decay
++    const float dwellDrive = isFrv1 ? (0.85f + 1.95f * timeNorm_) : (0.90f + 0.35f * timeNorm_);
++    const float decay = isFrv1 ? (0.38f + 0.49f * std::pow(decayNorm_, 0.72f))
++                               : (0.34f + 0.51f * std::pow(decayNorm_, 0.75f));
++    const float dampAlpha = isFrv1 ? (0.18f + 0.64f * toneNorm_) : (0.20f + 0.62f * toneNorm_);
++    const float chirpCoeff = isFrv1 ? 0.64f : 0.56f;
++    const float fenderTilt = isFrv1 ? (0.55f + 0.90f * toneNorm_) : (0.75f + 0.45f * toneNorm_);
++    const int springPre = isFrv1 ? 16 : std::max(4, static_cast<int>(32.0f * timeNorm_ * 0.001f * sampleRate_));
++
++    const int lenA = std::max(16, static_cast<int>(2180.0 * scaleLen_));
++    const int lenB = std::max(16, static_cast<int>(2710.0 * scaleLen_));
++    const int preSz = static_cast<int>(preDelay_.size());
++
++    float peak = 0.0f;
++    for (int i = 0; i < numSamples; ++i) {
++      smoothedInputSend_ += (targetInput - smoothedInputSend_) * inputGateCoeff_;
++      const float dry = (stereo ? 0.5f * (left[i] + right[i]) : left[i]) * smoothedInputSend_;
++
++      // Pre-delay + tube Dwell soft asymmetric saturation
++      preDelay_[static_cast<size_t>(preWrite_)] = dry;
++      int preRead = preWrite_ - springPre;
++      if (preRead < 0) preRead += preSz;
++      float excit = preDelay_[static_cast<size_t>(preRead)];
++      if (++preWrite_ >= preSz) preWrite_ = 0;
++
++      if (isFrv1) {
++        // '63 Tube driver warmth (asymmetric soft clip into spring transducer)
++        const float driven = excit * dwellDrive;
++        excit = std::tanh(driven + 0.08f * driven * driven) * 0.86f;
++      }
++
++      // 8-stage dispersive allpass chirp cascade -> classic surf "drip"
++      float chirp = excit;
++      const int stages = isFrv1 ? 8 : 5;
++      for (int s = 0; s < stages; ++s)
++        chirp = springAp_[s].allpassFixed(chirp, chirpCoeff);
++
++      // Coupled dual spring loops with damping + DC blocker
++      const float inA = chirp + decay * (0.78f * tankStateL_ + 0.22f * tankStateR_);
++      const float inB = chirp * 0.92f + decay * (-0.22f * tankStateL_ + 0.78f * tankStateR_);
++
++      tankDelayL1_.write(inA);
++      tankDelayR1_.write(inB);
++      const float outA = tankDelayL1_.read(lenA);
++      const float outB = tankDelayR1_.read(lenB);
++
++      dampL_ += dampAlpha * (outA - dampL_);
++      dampR_ += dampAlpha * (outB - dampR_);
++      tankStateL_ = tankDcBlock(dampL_, 0);
++      tankStateR_ = tankDcBlock(dampR_, 1);
++
++      // Fender tone control (high-shelf / presence accent) + stereo spring spread
++      const float rawL = 0.70f * outA + 0.30f * outB + 0.18f * chirp;
++      const float rawR = 0.30f * outA + 0.70f * outB - 0.14f * chirp;
++
++      outLp_[0] += 0.18f * (rawL - outLp_[0]);
++      outLp_[1] += 0.18f * (rawR - outLp_[1]);
++      const float hiL = rawL - outLp_[0];
++      const float hiR = rawR - outLp_[1];
++
++      const float wetL = flushDenormal(outLp_[0] + fenderTilt * hiL);
++      const float wetR = flushDenormal(outLp_[1] + fenderTilt * hiR);
++
++      left[i] = wetL;
++      peak = std::max(peak, std::abs(wetL));
++      if (stereo) {
++        right[i] = wetR;
++        peak = std::max(peak, std::abs(wetR));
++      }
++    }
++    return peak;
++  }
++
++  float processReverse(float* left, float* right, int numSamples, float targetInput) noexcept {
++    const bool stereo = (right != nullptr);
++    const int winSamples = std::clamp(
++        static_cast<int>((0.080f + 0.550f * timeNorm_) * sampleRate_),
++        128, static_cast<int>(revBuf_.size()) / 2 - 4);
++    const float feedback = 0.58f * std::pow(decayNorm_, 0.85f);
++    const float toneAlpha = 0.15f + 0.75f * toneNorm_;
++    const float phaseInc = 1.0f / static_cast<float>(winSamples);
++    const int cap = static_cast<int>(revBuf_.size());
++
++    float peak = 0.0f;
++    for (int i = 0; i < numSamples; ++i) {
++      smoothedInputSend_ += (targetInput - smoothedInputSend_) * inputGateCoeff_;
++      const float in = (stereo ? 0.5f * (left[i] + right[i]) : left[i]) * smoothedInputSend_;
++
++      revBuf_[static_cast<size_t>(revWrite_)] = flushDenormal(in + revFbState_ * feedback);
++
++      // Dual 50%-staggered equal-power half-sine reverse windows
++      auto readRevWindow = [&](float phase) -> float {
++        const float win = std::sin(kPi * phase);
++        const int readBack = std::max(1, static_cast<int>(phase * static_cast<float>(winSamples) * 2.0f) + 2);
++        int idx = revWrite_ - readBack;
++        while (idx < 0) idx += cap;
++        return revBuf_[static_cast<size_t>(idx)] * win;
++      };
++
++      const float tapA = readRevWindow(revPhaseA_);
++      const float tapB = readRevWindow(revPhaseB_);
++
++      revPhaseA_ += phaseInc;
++      if (revPhaseA_ >= 1.0f) revPhaseA_ -= 1.0f;
++      revPhaseB_ += phaseInc;
++      if (revPhaseB_ >= 1.0f) revPhaseB_ -= 1.0f;
++
++      if (++revWrite_ >= cap) revWrite_ = 0;
++
++      const float sum = 0.85f * (tapA + tapB);
++      dampL_ += toneAlpha * (sum - dampL_);
++      revFbState_ = tankDcBlock(dampL_, 0);
++
++      // Slight stereo decorrelation between window A & B
++      const float wetL = flushDenormal(dampL_ + 0.14f * (tapA - tapB));
++      const float wetR = flushDenormal(dampL_ - 0.14f * (tapA - tapB));
++
++      left[i] = wetL;
++      peak = std::max(peak, std::abs(wetL));
++      if (stereo) {
++        right[i] = wetR;
++        peak = std::max(peak, std::abs(wetR));
++      }
++    }
++    return peak;
++  }
++
++  Model model_{Model::HolyGrailSpring};
++  double sampleRate_{48000.0};
++  double scaleLen_{1.0};
++
++  float timeNorm_{0.45f};
++  float decayNorm_{0.48f};
++  float toneNorm_{0.58f};
++  bool modEnabled_{false};
++  float modDepthNorm_{0.32f};
++
++  std::vector<float> preDelay_;
++  int preWrite_{0};
++
++  std::array<DelayLine, 4> inAp_;
++  DelayLine modApL_, modApR_;
++  DelayLine tankDelayL1_, tankDelayR1_;
++  DelayLine tankApL_, tankApR_;
++  DelayLine tankDelayL2_, tankDelayR2_;
++  std::array<DelayLine, 8> springAp_;
++
++  std::vector<float> revBuf_;
++  int revWrite_{0};
++  float revPhaseA_{0.0f}, revPhaseB_{0.5f};
++  float revFbState_{0.0f};
++
++  float tankStateL_{0.0f}, tankStateR_{0.0f};
++  float dampL_{0.0f}, dampR_{0.0f};
++  std::array<float, 2> tankDcX_{}, tankDcY_{};
++  std::array<float, 2> outLp_{};
++
++  float inputGateCoeff_{0.002f};
++  float dcCoeff_{0.996f};
++  float lfoInc_{0.0001f};
++  float lfoPhase_{0.0f};
++  float smoothedInputSend_{0.0f};
++
++  float tailEnv_{0.0f};
++  int pendingAudioSamples_{0};
++  int silentFrames_{0};
++  bool tailActive_{false};
++};
++
++}  // namespace t3k
 diff --git a/plugin/include/RtWorkerPool.h b/plugin/include/RtWorkerPool.h
 index a7e391b..938bb1a 100644
 --- a/plugin/include/RtWorkerPool.h
@@ -595,10 +1490,139 @@ index 9cc874b..7c8d760 100644
        }
      }
 diff --git a/plugin/src/Processor.cpp b/plugin/src/Processor.cpp
-index 1f8373b..b62e423 100644
+index 1f8373b..413fbe6 100644
 --- a/plugin/src/Processor.cpp
 +++ b/plugin/src/Processor.cpp
-@@ -1345,8 +1345,8 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+@@ -619,23 +619,70 @@ void TONE3000Processor::prepareChain(std::vector<std::unique_ptr<ChainBlock>>& b
+     block->outputGainSmoother.reset(chainRate, 0.05f);
+     block->mixSmoother.reset(chainRate, 0.05f);
+     block->namNormalizationSmoother.reset(chainRate, 0.05f);
++    block->fxDryShareSmoother.reset(chainRate, 0.03f);
+     block->inputGainSmoother.setCurrentAndTargetValue(1.0f);   // updated on first process
+     block->outputGainSmoother.setCurrentAndTargetValue(1.0f);  // updated on first process
+     block->mixSmoother.setCurrentAndTargetValue(block->mixNormalized);
+     block->namNormalizationSmoother.setCurrentAndTargetValue(1.0f);
++    {
++      const float m = juce::jlimit(0.0f, 1.0f, block->mixNormalized);
++      const float initDry = (m <= 0.5f) ? 1.0f : 2.0f * (1.0f - m);
++      block->fxDryShareSmoother.setCurrentAndTargetValue(block->enabled ? initDry : 1.0f);
++    }
+     block->wetFadeGain.reset(chainRate, kWetFadeSeconds);
+     block->wetFadeGain.setCurrentAndTargetValue(block->enabled ? 1.0f : 0.0f);
+     block->swapWetMuteGain.reset(chainRate, kWetFadeSeconds);
+     block->swapWetMuteGain.setCurrentAndTargetValue(1.0f);
++    block->smoothersInitialized = true;
+ 
+     prepareBlockForChainRate(*block);
+   }
+ }
+ 
++void TONE3000Processor::ensureBuiltinFxPrepared(ChainBlock& block) {
++  if (!block.isBuiltinFx())
++    return;
++
++  const double chainRate = chainSampleRate();
++  const int baseBlockSize = juce::jmax(1, chainBaseBlockSize());
++  if (!block.smoothersInitialized) {
++    block.inputGainSmoother.reset(chainRate, 0.05f);
++    block.outputGainSmoother.reset(chainRate, 0.05f);
++    block.mixSmoother.reset(chainRate, 0.05f);
++    block.namNormalizationSmoother.reset(chainRate, 0.05f);
++    block.fxDryShareSmoother.reset(chainRate, 0.03f);
++    block.inputGainSmoother.setCurrentAndTargetValue(1.0f);
++    block.outputGainSmoother.setCurrentAndTargetValue(1.0f);
++    block.mixSmoother.setCurrentAndTargetValue(block.mixNormalized);
++    block.namNormalizationSmoother.setCurrentAndTargetValue(1.0f);
++    const float m = juce::jlimit(0.0f, 1.0f, block.mixNormalized);
++    const float initDry = (m <= 0.5f) ? 1.0f : 2.0f * (1.0f - m);
++    block.fxDryShareSmoother.setCurrentAndTargetValue(block.enabled ? initDry : 1.0f);
++    block.wetFadeGain.reset(chainRate, kWetFadeSeconds);
++    block.wetFadeGain.setCurrentAndTargetValue(block.enabled ? 1.0f : 0.0f);
++    block.swapWetMuteGain.reset(chainRate, kWetFadeSeconds);
++    block.swapWetMuteGain.setCurrentAndTargetValue(1.0f);
++    block.smoothersInitialized = true;
++  }
++
++  block.fxBaseRateIsland.prepare(chainOversampleFactor.load(), baseBlockSize);
++  if (block.type == ChainBlockType::DELAY) {
++    if (block.delayEngine == nullptr)
++      block.delayEngine = std::make_unique<t3k::DelayEngine>();
++    block.delayEngine->prepare(kChainBaseSampleRate, baseBlockSize);
++  } else if (block.type == ChainBlockType::REVERB) {
++    if (block.reverbEngine == nullptr)
++      block.reverbEngine = std::make_unique<t3k::ReverbEngine>();
++    block.reverbEngine->prepare(kChainBaseSampleRate, baseBlockSize);
++  }
++}
++
+ void TONE3000Processor::prepareBlockForChainRate(ChainBlock& block) {
+   const double chainRate = chainSampleRate();
+   block.eq.prepare(chainRate);
+   block.spectrum.prepare(chainRate);
++  if (block.isBuiltinFx())
++    ensureBuiltinFxPrepared(block);
+ }
+ 
+ // See the declaration. Both lanes are scanned regardless of stereo mode:
+@@ -643,10 +690,16 @@ void TONE3000Processor::prepareBlockForChainRate(ChainBlock& block) {
+ // stereo toggles can never truncate a host's tail rendering mid-session.
+ void TONE3000Processor::refreshIrTailLength() {
+   int maxSamples = 0;
+-  for (const auto& l : lanes)
+-    for (const auto& b : l)
++  for (const auto& l : lanes) {
++    for (const auto& b : l) {
+       if (b->type == ChainBlockType::IR && b->convolverMono != nullptr)
+         maxSamples = std::max(maxSamples, b->irLengthBaseSamples);
++      else if (b->type == ChainBlockType::DELAY)
++        maxSamples = std::max(maxSamples, static_cast<int>(kChainBaseSampleRate * 2.5));
++      else if (b->type == ChainBlockType::REVERB)
++        maxSamples = std::max(maxSamples, static_cast<int>(kChainBaseSampleRate * 6.0));
++    }
++  }
+   irTailBaseSamples.store(maxSamples);
+ }
+ 
+@@ -1201,17 +1254,36 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+     // dry share of the user's mix holds and never exposes the un-processed
+     // input). A disabled block keeps processing until the glide reaches
+     // bypass, then is skipped exactly like before.
++    const bool builtinFx = block->isBuiltinFx();
+     const bool swapPending = block->swapFadePending.load();
+     const bool muteSwap = swapPending && block->swapMuteWet.load();
+     const bool wantsWet = block->enabled && !(swapPending && !muteSwap);
+-    block->wetFadeGain.setTargetValue(block->loaded && wantsWet ? 1.0f : 0.0f);
++    const bool trailsBypass = builtinFx && block->trailsEnabled && !swapPending;
++
++    bool engineTailActive = false;
++    if (builtinFx) {
++      if (block->type == ChainBlockType::DELAY && block->delayEngine != nullptr)
++        engineTailActive = block->delayEngine->isTailActive();
++      else if (block->type == ChainBlockType::REVERB && block->reverbEngine != nullptr)
++        engineTailActive = block->reverbEngine->isTailActive();
++    }
++
++    const bool keepRunning =
++        block->loaded && (wantsWet || (trailsBypass && engineTailActive));
++    block->wetFadeGain.setTargetValue(keepRunning ? 1.0f : 0.0f);
+     block->swapWetMuteGain.setTargetValue(muteSwap ? 0.0f : 1.0f);
+     const bool wetSilent =
+         !block->wetFadeGain.isSmoothing() && block->wetFadeGain.getCurrentValue() <= 0.001f;
+     if (wetSilent)
+       block->swapFadeDone.store(true);  // a waiting requester may splice now
+ 
+-    if (!block->loaded || (!wantsWet && wetSilent)) {
++    if (!block->loaded || (!keepRunning && wetSilent)) {
++      if (builtinFx && !trailsBypass && !wantsWet) {
++        if (block->delayEngine != nullptr)
++          block->delayEngine->reset();
++        if (block->reverbEngine != nullptr)
++          block->reverbEngine->reset();
++      }
+       // Not processing: park the block's meters at the floor. The EQ view can
+       // still be open, so keep its analyzer fed with the pass-through audio.
+       block->inputMeterDb.store(-60.0f);
+@@ -1345,8 +1417,8 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
            if (!std::isfinite(modelLoudnessDb) || modelLoudnessDb < -100.0f || modelLoudnessDb > 0.0f) {
              modelLoudnessDb = targetLufs;
            }
@@ -609,11 +1633,397 @@ index 1f8373b..b62e423 100644
          }
          block->namNormalizationSmoother.setTargetValue(blockGain);
  
+@@ -1415,6 +1487,39 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+       } catch (const std::exception& e) {
+         DBG("Error in IR processing for block " << block->id << ": " << e.what());
+       }
++    } else if (block->type == ChainBlockType::DELAY && block->delayEngine != nullptr) {
++      auto* engine = block->delayEngine.get();
++      engine->setModel(block->fxModel == 1 ? t3k::DelayEngine::Model::CarbonCopy
++                                           : t3k::DelayEngine::Model::Dd3);
++      engine->setTimeNormalized(block->fxTime);
++      engine->setFeedbackNormalized(block->fxFeedback);
++      engine->setToneNormalized(block->fxTone);
++      engine->setModEnabled(block->fxModEnabled);
++      engine->setModDepthNormalized(block->fxModDepth);
++
++      float* chs[2] = {buffer.getWritePointer(0),
++                       numChannels > 1 ? buffer.getWritePointer(1) : nullptr};
++      block->fxBaseRateIsland.processBaseRateIsland(
++          chs, numChannels, numSamples,
++          [engine, numChannels, wantsWet](float** baseCh, int baseFrames) {
++            engine->process(baseCh[0], numChannels > 1 ? baseCh[1] : nullptr, baseFrames, wantsWet);
++          });
++    } else if (block->type == ChainBlockType::REVERB && block->reverbEngine != nullptr) {
++      auto* engine = block->reverbEngine.get();
++      engine->setModel(t3k::ReverbEngine::modelFromIndex(block->fxModel));
++      engine->setTimeNormalized(block->fxTime);
++      engine->setDecayNormalized(block->fxFeedback);
++      engine->setToneNormalized(block->fxTone);
++      engine->setModEnabled(block->fxModEnabled);
++      engine->setModDepthNormalized(block->fxModDepth);
++
++      float* chs[2] = {buffer.getWritePointer(0),
++                       numChannels > 1 ? buffer.getWritePointer(1) : nullptr};
++      block->fxBaseRateIsland.processBaseRateIsland(
++          chs, numChannels, numSamples,
++          [engine, numChannels, wantsWet](float** baseCh, int baseFrames) {
++            engine->process(baseCh[0], numChannels > 1 ? baseCh[1] : nullptr, baseFrames, wantsWet);
++          });
+     }
+ 
+     // EQ in the POST position (default): shapes the wet signal after the
+@@ -1443,30 +1548,44 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+         (block->type == ChainBlockType::IR && !block->irIsLong) ? -18.0f : 0.0f;
+     const float cabPadGain = juce::Decibels::decibelsToGain(irOffsetDb);
+     const float gainDb = (block->outputGainNormalized - 0.5f) * 48.0f;
+-    block->outputGainSmoother.setTargetValue(juce::Decibels::decibelsToGain(gainDb));
+-    block->mixSmoother.setTargetValue(juce::jlimit(0.0f, 1.0f, block->mixNormalized));
++    const float targetOutGain =
++        (trailsBypass && !wantsWet) ? 1.0f : juce::Decibels::decibelsToGain(gainDb);
++    block->outputGainSmoother.setTargetValue(targetOutGain);
++    const float clampedMix = juce::jlimit(0.0f, 1.0f, block->mixNormalized);
++    block->mixSmoother.setTargetValue(clampedMix);
++    if (builtinFx) {
++      const float activeDry = (clampedMix <= 0.5f) ? 1.0f : 2.0f * (1.0f - clampedMix);
++      block->fxDryShareSmoother.setTargetValue(wantsWet ? activeDry : 1.0f);
++    }
+ 
+     float blockOutputPeak = 0.0f;
+     for (int i = 0; i < numSamples; ++i) {
+-      // wetFadeGain rides the mix (bypass-bound glides crossfade toward
+-      // dry) and glides the post-mix Out Gain to unity in step, so a
+-      // completed fade lands exactly on the skipped block's pass-through.
+-      // swapWetMuteGain and the cab pad ride the wet term only, pre-mix
+-      // (engine swaps dip the wet path to silence without exposing the dry
+-      // input); see ChainBlock.h.
+       const float wetGain = block->swapWetMuteGain.getNextValue() * cabPadGain;
+       const float outGain = block->outputGainSmoother.getNextValue();
+       const float fade = block->wetFadeGain.getNextValue();
+-      const float m = block->mixSmoother.getNextValue() * fade;
++      const float mixVal = block->mixSmoother.getNextValue();
++
++      float dryShare = 1.0f - mixVal * fade;
++      float wetShare = mixVal * fade;
+       const float postGain = 1.0f + (outGain - 1.0f) * fade;
++      if (builtinFx) {
++        // Pedal Mix Law: 0..50% keeps unity 0 dB dry while sweeping wet 0..100%;
++        // 50..100% pulls dry down to Kill-Dry. During Trails bypass, dry glides
++        // smoothly to unity while tails ring cleanly over untouched guitar.
++        const float targetDry = block->fxDryShareSmoother.getNextValue();
++        const float targetWet = (mixVal <= 0.5f) ? (2.0f * mixVal) : 1.0f;
++        dryShare = 1.0f + (targetDry - 1.0f) * fade;
++        wetShare = targetWet * fade;
++      }
++
+       float wetL = buffer.getWritePointer(0)[i] * wetGain;
+       float dryL = dryScratch.getReadPointer(0)[i];
+-      buffer.getWritePointer(0)[i] = (dryL * (1.0f - m) + wetL * m) * postGain;
++      buffer.getWritePointer(0)[i] = (dryL * dryShare + wetL * wetShare) * postGain;
+       blockOutputPeak = std::max(blockOutputPeak, std::abs(buffer.getWritePointer(0)[i]));
+       if (numChannels > 1) {
+         float wetR = buffer.getWritePointer(1)[i] * wetGain;
+         float dryR = dryScratch.getReadPointer(1)[i];
+-        buffer.getWritePointer(1)[i] = (dryR * (1.0f - m) + wetR * m) * postGain;
++        buffer.getWritePointer(1)[i] = (dryR * dryShare + wetR * wetShare) * postGain;
+         blockOutputPeak = std::max(blockOutputPeak, std::abs(buffer.getWritePointer(1)[i]));
+       }
+     }
 diff --git a/plugin/src/ProcessorChain.cpp b/plugin/src/ProcessorChain.cpp
-index 8262dde..7e42cd4 100644
+index 8262dde..e0da2ff 100644
 --- a/plugin/src/ProcessorChain.cpp
 +++ b/plugin/src/ProcessorChain.cpp
-@@ -1683,9 +1683,10 @@ void TONE3000Processor::disableAllBlockSpectrums() {
+@@ -334,6 +334,132 @@ std::string TONE3000Processor::loadTone(const juce::String& toneJsonString,
+   return blockId;
+ }
+ 
++static juce::String makeBuiltinToneJson(ChainBlockType type) {
++  juce::DynamicObject::Ptr tone = new juce::DynamicObject();
++  const bool isDelay = type == ChainBlockType::DELAY;
++  tone->setProperty("id", isDelay ? -1000 : -2000);
++  tone->setProperty("title", isDelay ? "Built-in Delay" : "Built-in Reverb");
++  tone->setProperty("format", isDelay ? "delay" : "reverb");
++  tone->setProperty("gear", isDelay ? "delay" : "reverb");
++  tone->setProperty("local", true);
++  tone->setProperty("models_count", isDelay ? 2 : 5);
++
++  juce::Array<juce::var> models;
++  auto addM = [&](int id, const char* name) {
++    juce::DynamicObject::Ptr m = new juce::DynamicObject();
++    m->setProperty("id", id);
++    m->setProperty("name", name);
++    models.add(juce::var(m.get()));
++  };
++  if (isDelay) {
++    addM(0, "Boss DD-3 (Digital Delay)");
++    addM(1, "MXR Carbon Copy (Analog)");
++  } else {
++    addM(0, "EHX Holy Grail · Spring");
++    addM(1, "EHX Holy Grail · Hall");
++    addM(2, "EHX Holy Grail · Plate");
++    addM(3, "EHX Holy Grail · Reverse");
++    addM(4, "Boss FRV-1 ('63 Spring)");
++  }
++  tone->setProperty("models", models);
++  return juce::JSON::toString(juce::var(tone.get()));
++}
++
++std::string TONE3000Processor::addBuiltinEffect(const juce::String& effectKind, int model,
++                                                const std::string& targetInsertId) {
++  const juce::String normalized = effectKind.toLowerCase().trim();
++  ChainBlockType type;
++  if (normalized == "delay") {
++    type = ChainBlockType::DELAY;
++    model = juce::jlimit(0, 1, model);
++  } else if (normalized == "reverb") {
++    type = ChainBlockType::REVERB;
++    model = juce::jlimit(0, 4, model);
++  } else {
++    return "";
++  }
++
++  juce::ScopedLock lock(chainMutex);
++  pushChainHistory();
++
++  const std::string blockId = juce::Uuid().toString().toStdString();
++  auto block = std::make_unique<ChainBlock>(blockId, type);
++
++  if (type == ChainBlockType::DELAY) {
++    if (model == 0) {
++      block->fxTime = 0.50f;
++      block->fxFeedback = 0.36f;
++      block->fxTone = 0.72f;
++      block->fxModEnabled = false;
++      block->fxModDepth = 0.30f;
++      block->mixNormalized = 0.32f;
++    } else {
++      block->fxTime = 0.48f;
++      block->fxFeedback = 0.42f;
++      block->fxTone = 0.38f;
++      block->fxModEnabled = true;
++      block->fxModDepth = 0.45f;
++      block->mixNormalized = 0.34f;
++    }
++  } else {
++    if (model == 4) {
++      block->fxTime = 0.52f;
++      block->fxFeedback = 0.50f;
++      block->fxTone = 0.62f;
++      block->fxModEnabled = false;
++      block->fxModDepth = 0.0f;
++      block->mixNormalized = 0.38f;
++    } else {
++      block->fxTime = 0.45f;
++      block->fxFeedback = 0.48f;
++      block->fxTone = 0.58f;
++      block->fxModEnabled = (model == 1 || model == 2);
++      block->fxModDepth = 0.32f;
++      block->mixNormalized = 0.35f;
++    }
++  }
++
++  block->trailsEnabled = true;
++  block->fxModel = model;
++  block->activeModelId = model;
++  block->loaded = true;
++  block->loadFailed = false;
++  block->modelLoading = false;
++
++  const juce::String toneJson = makeBuiltinToneJson(type);
++  setToneOnBlock(*block, type == ChainBlockType::DELAY ? -1000 : -2000, toneJson,
++                 juce::JSON::parse(toneJson));
++  prepareBlockForChainRate(*block);
++
++  Lane* targetLane = nullptr;
++  Lane::iterator slot;
++  if (!targetInsertId.empty()) {
++    for (auto& l : lanes) {
++      auto it = std::find_if(l.begin(), l.end(), [&](const std::unique_ptr<ChainBlock>& b) {
++        return isInsertBlock(b) && b->id == targetInsertId;
++      });
++      if (it != l.end()) {
++        targetLane = &l;
++        slot = it;
++        break;
++      }
++    }
++  }
++  if (targetLane == nullptr) {
++    targetLane = &activeChain();
++    slot = std::find_if(targetLane->begin(), targetLane->end(), isInsertBlock);
++  }
++
++  if (slot != targetLane->end())
++    *slot = std::move(block);
++  else
++    targetLane->push_back(std::move(block));
++  alignBranchLaneLengths();
++  refreshIrTailLength();
++  bumpChainRevision();
++  return blockId;
++}
++
+ std::string TONE3000Processor::landToneBlock(std::unique_ptr<ChainBlock> block,
+                                              const juce::String& side, int index) {
+   const std::string newId = block->id;
+@@ -344,9 +470,15 @@ std::string TONE3000Processor::landToneBlock(std::unique_ptr<ChainBlock> block,
+   else
+     target.insert(target.begin() + index, std::move(block));
+   alignBranchLaneLengths();
++  refreshIrTailLength();
+ 
+   bumpChainRevision();
+-  queueActiveModelLoad(*findBlockById(newId));
++  if (ChainBlock* landed = findBlockById(newId)) {
++    if (landed->isBuiltinFx())
++      prepareBlockForChainRate(*landed);
++    else
++      queueActiveModelLoad(*landed);
++  }
+   return newId;
+ }
+ 
+@@ -380,10 +512,10 @@ std::string TONE3000Processor::duplicateChainBlock(const std::string& sourceBloc
+   auto clone = std::make_unique<ChainBlock>(newId, source->type);
+   applyBlockSettings(*clone, serializeBlockSettings(*source));
+   setToneOnBlock(*clone, source->toneId, source->toneJson, source->toneVar);
+-  clone->activeModelId = source->activeModelId;
++  clone->activeModelId = source->isBuiltinFx() ? source->fxModel : source->activeModelId;
+   clone->modelCache = source->modelCache;
+-  clone->loaded = false;
+-  clone->modelLoading = true;
++  clone->loaded = source->isBuiltinFx();
++  clone->modelLoading = !source->isBuiltinFx();
+   clone->applyDefaultMixOnLoad = false;  // the copied mix is a setting, not a default
+ 
+   landToneBlock(std::move(clone), side, index);
+@@ -442,10 +574,12 @@ std::string TONE3000Processor::pasteChainBlock(const juce::String& side, int ind
+   const juce::String toneJson = blockClipboardSettings.getProperty("toneJson").toString();
+   setToneOnBlock(*block, blockClipboardSettings.getProperty("toneId", 0), toneJson,
+                  juce::JSON::parse(toneJson));
+-  block->activeModelId = blockClipboardSettings.getProperty("activeModelId", 0);
++  block->activeModelId = block->isBuiltinFx()
++      ? block->fxModel
++      : static_cast<int>(blockClipboardSettings.getProperty("activeModelId", 0));
+   block->modelCache = blockClipboardModelCache;
+-  block->loaded = false;
+-  block->modelLoading = true;
++  block->loaded = block->isBuiltinFx();
++  block->modelLoading = !block->isBuiltinFx();
+   block->applyDefaultMixOnLoad = false;  // the copied mix is a setting, not a default
+ 
+   landToneBlock(std::move(block), side, index);
+@@ -976,15 +1110,19 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+   struct BlockRow {
+     juce::String id;
+     bool isInsert = false;
++    bool builtin = false;
++    juce::String blockType;
+     juce::var toneSummary;
+     int toneId = 0;
+     int activeModelId = 0;
+     bool loaded = false, loadFailed = false, modelLoading = false, irLong = false;
+     bool hasInputDbu = false, hasOutputDbu = false;
+     double inputDbu = 0.0, outputDbu = 0.0;
+-    bool enabled = true, normalize = true;
++    bool enabled = true, normalize = true, trails = true, fxModEnabled = false;
++    int fxModel = 0;
+     double slimSize = 0.0;
+     float inputGain = 0.5f, outputGain = 0.5f, mix = 1.0f;
++    float fxTime = 0.46f, fxFeedback = 0.38f, fxTone = 0.55f, fxModDepth = 0.45f;
+     juce::var eq;
+     bool rtFailed = false;
+   };
+@@ -1019,11 +1157,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+         // Drain the audio thread's failure flag; the RT path can't build
+         // strings or write logs, so it gets reported below, outside the lock.
+         row.rtFailed = block->rtProcessingFailed.exchange(false);
++        row.blockType = chainBlockTypeToString(block->type);
+         if (block->type == ChainBlockType::INSERT) {
+           row.isInsert = true;
+           out.push_back(std::move(row));
+           continue;
+         }
++        row.builtin = block->isBuiltinFx();
+         row.toneSummary = block->toneSummary;
+         row.toneId = block->toneId;
+         row.activeModelId = block->activeModelId;
+@@ -1048,6 +1188,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+         }
+         row.enabled = block->enabled;
+         row.normalize = block->normalizeEnabled;
++        row.trails = block->trailsEnabled;
++        row.fxModel = block->fxModel;
++        row.fxTime = block->fxTime;
++        row.fxFeedback = block->fxFeedback;
++        row.fxTone = block->fxTone;
++        row.fxModEnabled = block->fxModEnabled;
++        row.fxModDepth = block->fxModDepth;
+         row.slimSize = block->namSlimSize;
+         row.inputGain = block->inputGainNormalized;
+         row.outputGain = block->outputGainNormalized;
+@@ -1094,6 +1241,8 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+       }
+ 
+       item->setProperty("kind", "tone");
++      item->setProperty("blockType", row.blockType);
++      item->setProperty("builtin", row.builtin);
+ 
+       // Slim tone summary, nested (not spread) so runtime fields never
+       // collide with tone fields. Built once when the tone was set (see
+@@ -1126,6 +1275,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+       juce::DynamicObject::Ptr params = new juce::DynamicObject();
+       params->setProperty("enabled", row.enabled);
+       params->setProperty("normalize", row.normalize);
++      params->setProperty("trails", row.trails);
++      params->setProperty("fxModel", row.fxModel);
++      params->setProperty("fxTime", row.fxTime);
++      params->setProperty("fxFeedback", row.fxFeedback);
++      params->setProperty("fxTone", row.fxTone);
++      params->setProperty("fxModEnabled", row.fxModEnabled);
++      params->setProperty("fxModDepth", row.fxModDepth);
+       params->setProperty("slimSize", row.slimSize);
+       params->setProperty("inputGain", row.inputGain);
+       params->setProperty("outputGain", row.outputGain);
+@@ -1490,8 +1646,11 @@ bool TONE3000Processor::setBlockParam(const std::string& blockId, const juce::St
+     return false;
+ 
+   // Validate before recording history, so failed calls never leave an entry.
+-  const bool isContinuous = param == "inputGain" || param == "outputGain" || param == "mix";
+-  const bool isKnown = isContinuous || param == "enabled" || param == "normalize";
++  const bool isContinuous = param == "inputGain" || param == "outputGain" || param == "mix" ||
++                            param == "fxTime" || param == "fxFeedback" || param == "fxTone" ||
++                            param == "fxModDepth";
++  const bool isKnown = isContinuous || param == "enabled" || param == "normalize" ||
++                       param == "trails" || param == "fxModel" || param == "fxModEnabled";
+   if (!isKnown) {
+     DBG("setBlockParam: unknown param: " << param);
+     return false;
+@@ -1505,6 +1664,23 @@ bool TONE3000Processor::setBlockParam(const std::string& blockId, const juce::St
+     block->enabled = value > 0.5;
+   } else if (param == "normalize") {
+     block->normalizeEnabled = value > 0.5;
++  } else if (param == "trails") {
++    block->trailsEnabled = value > 0.5;
++  } else if (param == "fxModel") {
++    const int maxModel = block->type == ChainBlockType::DELAY ? 1 : 4;
++    const int m = juce::jlimit(0, maxModel, static_cast<int>(std::lround(value)));
++    block->fxModel = m;
++    block->activeModelId = m;
++  } else if (param == "fxTime") {
++    block->fxTime = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
++  } else if (param == "fxFeedback") {
++    block->fxFeedback = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
++  } else if (param == "fxTone") {
++    block->fxTone = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
++  } else if (param == "fxModEnabled") {
++    block->fxModEnabled = value > 0.5;
++  } else if (param == "fxModDepth") {
++    block->fxModDepth = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
+   } else if (param == "inputGain") {
+     block->inputGainNormalized = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
+   } else if (param == "outputGain") {
+@@ -1683,9 +1859,10 @@ void TONE3000Processor::disableAllBlockSpectrums() {
        block->spectrum.setEnabled(false);
  }
  
@@ -625,8 +2035,38 @@ index 8262dde..7e42cd4 100644
    DBG("TONE3000 access token updated (" << token.length() << " chars)");
  }
  
+diff --git a/plugin/src/ProcessorHistory.cpp b/plugin/src/ProcessorHistory.cpp
+index d8cbd4b..709a6c9 100644
+--- a/plugin/src/ProcessorHistory.cpp
++++ b/plugin/src/ProcessorHistory.cpp
+@@ -135,7 +135,8 @@ void TONE3000Processor::reconcileChainFromTree(const juce::ValueTree& chainState
+     std::unique_ptr<ChainBlock> block;
+     auto it = existing.find(blockId);
+     if (it != existing.end() && it->second->type == type &&
+-        (type == ChainBlockType::INSERT || it->second->toneId == toneId)) {
++        (type == ChainBlockType::INSERT || it->second->isBuiltinFx() ||
++         it->second->toneId == toneId)) {
+       block = std::move(it->second);
+       existing.erase(it);
+     } else {
+@@ -158,6 +159,15 @@ void TONE3000Processor::reconcileChainFromTree(const juce::ValueTree& chainState
+       setToneOnBlock(*block, toneId, toneJson, juce::JSON::parse(toneJson));
+     else
+       block->toneId = toneId;
++    if (block->isBuiltinFx()) {
++      block->activeModelId = block->fxModel;
++      block->loaded = true;
++      block->loadFailed = false;
++      block->modelLoading = false;
++      ensureBuiltinFxPrepared(*block);
++      target.push_back(std::move(block));
++      continue;
++    }
+     block->activeModelId = activeModelId;
+ 
+     // Engines survive only when the loaded model is still the right one.
 diff --git a/plugin/src/ProcessorModelLoader.cpp b/plugin/src/ProcessorModelLoader.cpp
-index 9bc19f6..d97fc9b 100644
+index 9bc19f6..52cd656 100644
 --- a/plugin/src/ProcessorModelLoader.cpp
 +++ b/plugin/src/ProcessorModelLoader.cpp
 @@ -1,6 +1,6 @@
@@ -701,6 +2141,81 @@ index 9bc19f6..d97fc9b 100644
    }
  
    juce::MemoryBlock memoryBlock;
+@@ -1203,7 +1226,8 @@ void TONE3000Processor::requestSwapFadeAndWait(const std::string& blockId, bool
+     // Nothing audible to fade: fresh block, failed/unloaded block, powered
+     // off, or no engine yet. The change can splice in directly.
+     const bool audible = block->loaded && block->enabled &&
+-                         (block->namEngine != nullptr || block->convolverMono != nullptr);
++                         (block->namEngine != nullptr || block->convolverMono != nullptr ||
++                          block->delayEngine != nullptr || block->reverbEngine != nullptr);
+     if (!audible)
+       return;
+     block->swapMuteWet.store(muteWetOnly);
+@@ -1435,6 +1459,8 @@ void TONE3000Processor::applyPreparedModelToChainBlock(ChainBlock& block, ChainB
+   // can be blocked on the lock.
+   if (newType == ChainBlockType::NAM && prepared.namEngine != nullptr) {
+     block.type = newType;  // may differ while a tone swap was in flight
++    block.delayEngine.reset();
++    block.reverbEngine.reset();
+     std::swap(block.namEngine, prepared.namEngine);            // new engine in, old out
+     std::swap(block.convolverMono, prepared.convolverMono);    // null in, any old IR out
+     std::swap(block.convolverStereo, prepared.convolverStereo);
+@@ -1453,6 +1479,8 @@ void TONE3000Processor::applyPreparedModelToChainBlock(ChainBlock& block, ChainB
+ 
+   } else if (newType == ChainBlockType::IR && prepared.convolverMono != nullptr) {
+     block.type = newType;
++    block.delayEngine.reset();
++    block.reverbEngine.reset();
+     std::swap(block.namEngine, prepared.namEngine);            // null in, any old NAM out
+     std::swap(block.convolverMono, prepared.convolverMono);
+     std::swap(block.convolverStereo, prepared.convolverStereo);
+diff --git a/plugin/src/ProcessorState.cpp b/plugin/src/ProcessorState.cpp
+index 60e2e4a..024a43b 100644
+--- a/plugin/src/ProcessorState.cpp
++++ b/plugin/src/ProcessorState.cpp
+@@ -200,6 +200,15 @@ juce::ValueTree TONE3000Processor::serializeBlockSettings(const ChainBlock& bloc
+   blockState.setProperty("inputGain", block.inputGainNormalized, nullptr);
+   blockState.setProperty("outputGain", block.outputGainNormalized, nullptr);
+   blockState.setProperty("mix", block.mixNormalized, nullptr);
++  if (block.isBuiltinFx()) {
++    blockState.setProperty("trails", block.trailsEnabled, nullptr);
++    blockState.setProperty("fxModel", block.fxModel, nullptr);
++    blockState.setProperty("fxTime", block.fxTime, nullptr);
++    blockState.setProperty("fxFeedback", block.fxFeedback, nullptr);
++    blockState.setProperty("fxTone", block.fxTone, nullptr);
++    blockState.setProperty("fxModEnabled", block.fxModEnabled, nullptr);
++    blockState.setProperty("fxModDepth", block.fxModDepth, nullptr);
++  }
+ 
+   if (block.type != ChainBlockType::INSERT) {
+     blockState.setProperty("toneId", block.toneId, nullptr);
+@@ -217,6 +226,17 @@ void TONE3000Processor::applyBlockSettings(ChainBlock& block, const juce::ValueT
+   block.inputGainNormalized = static_cast<float>(blockState.getProperty("inputGain", 0.5f));
+   block.outputGainNormalized = static_cast<float>(blockState.getProperty("outputGain", 0.5f));
+   block.mixNormalized = static_cast<float>(blockState.getProperty("mix", 1.0f));
++  if (block.isBuiltinFx()) {
++    block.trailsEnabled = static_cast<bool>(blockState.getProperty("trails", true));
++    block.fxModel = static_cast<int>(blockState.getProperty("fxModel", 0));
++    block.fxTime = juce::jlimit(0.0f, 1.0f, static_cast<float>(blockState.getProperty("fxTime", 0.46f)));
++    block.fxFeedback = juce::jlimit(0.0f, 1.0f, static_cast<float>(blockState.getProperty("fxFeedback", 0.38f)));
++    block.fxTone = juce::jlimit(0.0f, 1.0f, static_cast<float>(blockState.getProperty("fxTone", 0.55f)));
++    block.fxModEnabled = static_cast<bool>(blockState.getProperty("fxModEnabled", false));
++    block.fxModDepth = juce::jlimit(0.0f, 1.0f, static_cast<float>(blockState.getProperty("fxModDepth", 0.45f)));
++    block.activeModelId = block.fxModel;
++    ensureBuiltinFxPrepared(block);
++  }
+ 
+   // States from before per-block sizes restore as lite (0.0). An engine the
+   // restore keeps loaded (see reconcileChainFromTree) retiers in place: the
+@@ -243,7 +263,7 @@ void TONE3000Processor::serializeChainToTree(
+   for (const auto& block : blocks) {
+     juce::ValueTree blockState = serializeBlockSettings(*block);
+ 
+-    if (includeModelData && block->type != ChainBlockType::INSERT) {
++    if (includeModelData && block->type != ChainBlockType::INSERT && !block->isBuiltinFx()) {
+       juce::ValueTree cacheState("ModelCache");
+       for (const auto& [modelId, modelData] : block->modelCache) {
+         // Only models the block's tone still references are persisted: the
 diff --git a/plugin/src/StandaloneAudioSettings.cpp b/plugin/src/StandaloneAudioSettings.cpp
 index 3303d27..763e73a 100644
 --- a/plugin/src/StandaloneAudioSettings.cpp
@@ -1416,10 +2931,19 @@ index fd0d1ee..bf4713e 100644
  #if !(JUCE_IOS || JUCE_ANDROID)
    if (auto* window = dynamic_cast<juce::DocumentWindow*>(getTopLevelComponent())) {
 diff --git a/plugin/ui/backend/Backend.h b/plugin/ui/backend/Backend.h
-index d12bb0f..c0f7b24 100644
+index d12bb0f..054b0b5 100644
 --- a/plugin/ui/backend/Backend.h
 +++ b/plugin/ui/backend/Backend.h
-@@ -130,7 +130,8 @@ public:
+@@ -43,6 +43,8 @@ public:
+   // Chain mutations
+   // Returns the new block id, "" on failure.
+   virtual std::string loadTone(const juce::String& toneJson, const std::string& targetInsertId) = 0;
++  virtual std::string addBuiltinEffect(const juce::String& effectKind, int model,
++                                       const std::string& targetInsertId) = 0;
+   // { blockId } or a user-facing { error }.
+   virtual juce::var loadLocalTonePath(const juce::File& source, const std::string& targetInsertId) = 0;
+   virtual juce::var loadLocalToneUrls(const juce::Array<juce::URL>& sources,
+@@ -130,7 +132,8 @@ public:
    // Misc
    virtual juce::String pluginVersion() = 0;
    virtual juce::String uniqueDeviceId() = 0;
@@ -1430,7 +2954,7 @@ index d12bb0f..c0f7b24 100644
    virtual void copyToClipboard(const juce::String& text) = 0;
    virtual bool copyLogs() = 0;
 diff --git a/plugin/ui/backend/ProcessorBackend.cpp b/plugin/ui/backend/ProcessorBackend.cpp
-index 5ca6fb4..227d44a 100644
+index 5ca6fb4..0ad8a06 100644
 --- a/plugin/ui/backend/ProcessorBackend.cpp
 +++ b/plugin/ui/backend/ProcessorBackend.cpp
 @@ -1,5 +1,6 @@
@@ -1440,7 +2964,18 @@ index 5ca6fb4..227d44a 100644
  #include "WindowKeyEvents.h"
  
  namespace t3k::ui {
-@@ -236,7 +237,7 @@ juce::var ProcessorBackend::pollAutoOffset() { return processor_.pollAutoOffset(
+@@ -49,6 +50,10 @@ std::string ProcessorBackend::loadTone(const juce::String& toneJson,
+                                        const std::string& targetInsertId) {
+   return processor_.loadTone(toneJson, targetInsertId);
+ }
++std::string ProcessorBackend::addBuiltinEffect(const juce::String& effectKind, int model,
++                                               const std::string& targetInsertId) {
++  return processor_.addBuiltinEffect(effectKind, model, targetInsertId);
++}
+ juce::var ProcessorBackend::loadLocalTonePath(const juce::File& source,
+                                               const std::string& targetInsertId) {
+   return processor_.loadLocalTonePath(source, targetInsertId);
+@@ -236,7 +241,7 @@ juce::var ProcessorBackend::pollAutoOffset() { return processor_.pollAutoOffset(
  juce::String ProcessorBackend::pluginVersion() { return JucePlugin_VersionString; }
  juce::String ProcessorBackend::uniqueDeviceId() { return juce::SystemStats::getUniqueDeviceID(); }
  void ProcessorBackend::setAccessToken(const juce::String& token) {
@@ -1449,6 +2984,19 @@ index 5ca6fb4..227d44a 100644
  }
  void ProcessorBackend::copyToClipboard(const juce::String& text) {
    juce::SystemClipboard::copyTextToClipboard(text);
+diff --git a/plugin/ui/backend/ProcessorBackend.h b/plugin/ui/backend/ProcessorBackend.h
+index 45c3dfa..6c9cc58 100644
+--- a/plugin/ui/backend/ProcessorBackend.h
++++ b/plugin/ui/backend/ProcessorBackend.h
+@@ -28,6 +28,8 @@ public:
+   bool resetToDefault() override;
+ 
+   std::string loadTone(const juce::String& toneJson, const std::string& targetInsertId) override;
++  std::string addBuiltinEffect(const juce::String& effectKind, int model,
++                               const std::string& targetInsertId) override;
+   juce::var loadLocalTonePath(const juce::File& source, const std::string& targetInsertId) override;
+   juce::var loadLocalToneUrls(const juce::Array<juce::URL>& sources,
+                               const std::string& targetInsertId) override;
 diff --git a/plugin/ui/core/Design.h b/plugin/ui/core/Design.h
 index 3a2736a..8f928ec 100644
 --- a/plugin/ui/core/Design.h
@@ -1493,6 +3041,116 @@ index 3a2736a..8f928ec 100644
  #if JUCE_MAC || JUCE_IOS
  inline constexpr bool kAppleModifierGlyphs = true;
  #else
+diff --git a/plugin/ui/core/GearGlyphs.h b/plugin/ui/core/GearGlyphs.h
+index 695abe4..60e131f 100644
+--- a/plugin/ui/core/GearGlyphs.h
++++ b/plugin/ui/core/GearGlyphs.h
+@@ -35,6 +35,12 @@ inline constexpr const char* kFileIcon =
+ inline constexpr const char* kIr =
+     R"svg(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none"><path d="M35 20H31.28C30.6245 19.9986 29.9865 20.212 29.4637 20.6075C28.9409 21.0029 28.562 21.5588 28.385 22.19L24.86 34.73C24.8373 34.8079 24.7899 34.8763 24.725 34.925C24.6601 34.9737 24.5811 35 24.5 35C24.4189 35 24.3399 34.9737 24.275 34.925C24.2101 34.8763 24.1627 34.8079 24.14 34.73L15.86 5.27C15.8373 5.19211 15.7899 5.12368 15.725 5.075C15.6601 5.02632 15.5811 5 15.5 5C15.4189 5 15.3399 5.02632 15.275 5.075C15.2101 5.12368 15.1627 5.19211 15.14 5.27L11.615 17.81C11.4387 18.4387 11.0621 18.9928 10.5423 19.388C10.0225 19.7833 9.38798 19.9981 8.735 20H5" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" /></svg>)svg";
+ 
++inline constexpr const char* kDelay =
++    R"svg(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none"><rect x="7" y="13" width="6" height="14" rx="2" stroke="#ffffff" stroke-width="2.5"/><rect x="17" y="9" width="6" height="22" rx="2" stroke="#ffffff" stroke-width="2.5" stroke-opacity="0.78"/><rect x="27" y="15" width="6" height="10" rx="2" stroke="#ffffff" stroke-width="2.5" stroke-opacity="0.48"/></svg>)svg";
++
++inline constexpr const char* kReverb =
++    R"svg(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none"><circle cx="20" cy="20" r="4" fill="#ffffff"/><circle cx="20" cy="20" r="9.5" stroke="#ffffff" stroke-width="2.2" stroke-opacity="0.8"/><circle cx="20" cy="20" r="15" stroke="#ffffff" stroke-width="2" stroke-opacity="0.45"/></svg>)svg";
++
+ // Mirrors the web's ICON_MAP (deprecated `full-rig` shares the Amp+Cab
+ // glyph); unknown or missing gear falls back to the amp.
+ inline const char* svgFor(const juce::String& gearId) {
+@@ -46,6 +52,8 @@ inline const char* svgFor(const juce::String& gearId) {
+   if (id == "space") return kSpace;
+   if (id == "experimental") return kExperimental;
+   if (id == "ir") return kIr;
++  if (id == "delay") return kDelay;
++  if (id == "reverb") return kReverb;
+   return kAmp;
+ }
+ 
+diff --git a/plugin/ui/core/Help.cpp b/plugin/ui/core/Help.cpp
+index 46733ce..a253e7e 100644
+--- a/plugin/ui/core/Help.cpp
++++ b/plugin/ui/core/Help.cpp
+@@ -177,6 +177,8 @@ std::map<Key, String> buildTable() {
+   t[Key::signInDismiss] = U("Dismiss: drop the error and return.");
+ 
+   // Chain gallery
++  t[Key::addBuiltinFx] =
++      U("Built-in FX: add a zero-latency Delay (DD-3 / Carbon Copy) or Reverb (Holy Grail Max / FRV-1) pedal offline.");
+   t[Key::addTile] =
+       U("Add Tone: browse TONE3000 for this slot, or drop a .nam or IR .wav file (or a folder of them). Right-click: paste / load file · drag: move.");
+   t[Key::closeToneBrowser] = U("Close: back to the chain.");
+@@ -235,6 +237,13 @@ std::map<Key, String> buildTable() {
+   t[Key::shareTone] = U("Share: copy TONE3000 link.");
+   t[Key::modelSelectSignedOut] = U("Models: sign in to TONE3000 to switch models.");
+   t[Key::backToChain] = U("Back: chain overview.");
++  t[Key::fxTrails] = U("Trails: on keeps delay/reverb tails ringing when bypassed; off hard-cuts and resets.");
++  t[Key::fxTime] = knobDesktop("Time / Dwell", "delay time, pre-delay, reverse swell window, or FRV-1 spring dwell.");
++  t[Key::fxFeedback] = knobDesktop("Feedback / Decay", "delay repeats or reverb decay tail length.");
++  t[Key::fxTone] = knobDesktop("Tone / Damp", "dark BBD roll-off, high damping, or Fender bright tilt.");
++  t[Key::fxMod] = U("Mod: toggle chorus/tank modulation for this pedal.");
++  t[Key::fxModDepth] = knobDesktop("Mod Depth", "depth of BBD delay vibrato or reverb tank modulation.");
++  t[Key::fxModel] = U("Pedal Mode: switch built-in delay or reverb algorithm.");
+ 
+   // EQ editor
+   t[Key::eqFader] = kTouch ? U("Band Fader: gain, ±15 dB. drag: adjust · double tap: reset.")
+diff --git a/plugin/ui/core/Help.h b/plugin/ui/core/Help.h
+index 7f96b8f..eb663e6 100644
+--- a/plugin/ui/core/Help.h
++++ b/plugin/ui/core/Help.h
+@@ -32,7 +32,7 @@ enum class Key {
+   // Sign-in screen
+   signInBack, signInCopyLink, signInPhone, signInNewCode, signInRetry, signInDismiss,
+   // Chain gallery
+-  addTile, closeToneBrowser, copyBlock, pasteBlock, loadFileTile, loadFolderTile, blockPower,
++  addTile, addBuiltinFx, closeToneBrowser, copyBlock, pasteBlock, loadFileTile, loadFolderTile, blockPower,
+   retryLoad, swapTone, removeBlock, panLeft, panRight, panLink, monoSum, panMonoSum, soloLeft,
+   soloRight, invertLeft, invertRight, swapChains, branchGap, branchJunction,
+   // Block card
+@@ -40,6 +40,7 @@ enum class Key {
+   blockSizeChip, blockCalibrated, blockUncalibrated, eqToggle, toneInfo, toneInfoLogin, viewOnT3k,
+   favoriteTone, unfavoriteTone, eqSlidersView, eqCurveView, eqReset, eqPre, eqPower, shareTone,
+   modelSelectSignedOut, backToChain,
++  fxTrails, fxTime, fxFeedback, fxTone, fxMod, fxModDepth, fxModel,
+   // EQ editor
+   eqFader, eqFaderPass, eqDot, eqFreqChip, eqGainChip, eqQChip,
+   // Meters
+diff --git a/plugin/ui/core/KnobScale.h b/plugin/ui/core/KnobScale.h
+index 641661c..beb87cc 100644
+--- a/plugin/ui/core/KnobScale.h
++++ b/plugin/ui/core/KnobScale.h
+@@ -212,5 +212,31 @@ inline const KnobScale& pan(bool left) {
+   return left ? leftScale : rightScale;
+ }
+ 
++inline const KnobScale& dd3Ms() {
++  static const KnobScale s = [] {
++    KnobScale c;
++    const auto ms = [](double n) { return 12.0 * std::pow(800.0 / 12.0, n); };
++    c.toDisplay = ms;
++    c.fromDisplay = [](double d) { return std::log(std::max(12.0, d) / 12.0) / std::log(800.0 / 12.0); };
++    c.format = [ms](double n) { return juce::String(juce::roundToInt(ms(n))) + " ms"; };
++    c.editText = [ms](double n) { return juce::String(juce::roundToInt(ms(n))); };
++    return c;
++  }();
++  return s;
++}
++
++inline const KnobScale& carbonCopyMs() {
++  static const KnobScale s = [] {
++    KnobScale c;
++    const auto ms = [](double n) { return 20.0 * std::pow(600.0 / 20.0, n); };
++    c.toDisplay = ms;
++    c.fromDisplay = [](double d) { return std::log(std::max(20.0, d) / 20.0) / std::log(600.0 / 20.0); };
++    c.format = [ms](double n) { return juce::String(juce::roundToInt(ms(n))) + " ms"; };
++    c.editText = [ms](double n) { return juce::String(juce::roundToInt(ms(n))); };
++    return c;
++  }();
++  return s;
++}
++
+ }  // namespace scales
+ }  // namespace t3k::ui
 diff --git a/plugin/ui/model/AudioDeviceState.cpp b/plugin/ui/model/AudioDeviceState.cpp
 index 063a95f..4ef2649 100644
 --- a/plugin/ui/model/AudioDeviceState.cpp
@@ -1517,6 +3175,99 @@ index 229958e..5b69c6c 100644
    bool hasControlPanel = false;
    bool hearYourself = true;
    bool feedbackRisk = false;
+diff --git a/plugin/ui/model/ChainState.cpp b/plugin/ui/model/ChainState.cpp
+index c8b2849..95c9cba 100644
+--- a/plugin/ui/model/ChainState.cpp
++++ b/plugin/ui/model/ChainState.cpp
+@@ -87,6 +87,13 @@ BlockParams parseParams(const juce::var& v) {
+   BlockParams p;
+   p.enabled = boolean(v, "enabled", true);
+   p.normalize = boolean(v, "normalize", true);
++  p.trails = boolean(v, "trails", true);
++  p.fxModel = integer(v, "fxModel", 0);
++  p.fxTime = num(v, "fxTime", 0.46);
++  p.fxFeedback = num(v, "fxFeedback", 0.38);
++  p.fxTone = num(v, "fxTone", 0.55);
++  p.fxModEnabled = boolean(v, "fxModEnabled", false);
++  p.fxModDepth = num(v, "fxModDepth", 0.45);
+   p.slimSize = num(v, "slimSize", 0);
+   p.inputGain = num(v, "inputGain", 0.5);
+   p.outputGain = num(v, "outputGain", 0.5);
+@@ -125,6 +132,8 @@ ToneSummary parseTone(const juce::var& v) {
+ ChainItem parseItem(const juce::var& v) {
+   ChainItem item;
+   item.blockId = str(v, "blockId").toStdString();
++  item.blockType = str(v, "blockType");
++  item.builtin = boolean(v, "builtin", false);
+   item.isInsert = str(v, "kind", "insert") != "tone";
+   if (item.isInsert)
+     return item;
+diff --git a/plugin/ui/model/ChainState.h b/plugin/ui/model/ChainState.h
+index d127995..a20ec60 100644
+--- a/plugin/ui/model/ChainState.h
++++ b/plugin/ui/model/ChainState.h
+@@ -65,6 +65,13 @@ inline bool isSlimSizeFull(double slimSize) { return slimSize >= 0.5; }
+ struct BlockParams {
+   bool enabled = true;
+   bool normalize = true;
++  bool trails = true;
++  int fxModel = 0;
++  double fxTime = 0.46;
++  double fxFeedback = 0.38;
++  double fxTone = 0.55;
++  bool fxModEnabled = false;
++  double fxModDepth = 0.45;
+   double slimSize = 0;
+   double inputGain = 0.5;
+   double outputGain = 0.5;
+@@ -109,6 +116,8 @@ struct ToneSummary {
+ struct ChainItem {
+   std::string blockId;
+   bool isInsert = true;
++  juce::String blockType;
++  bool builtin = false;
+ 
+   // Tone-block fields (unused for inserts).
+   ToneSummary tone;
+@@ -122,6 +131,9 @@ struct ChainItem {
+   BlockParams params;
+ 
+   bool isTone() const { return !isInsert; }
++  bool isDelay() const { return blockType.equalsIgnoreCase("delay"); }
++  bool isReverb() const { return blockType.equalsIgnoreCase("reverb"); }
++  bool isBuiltinFx() const { return builtin || isDelay() || isReverb(); }
+ };
+ 
+ struct PresetInfo {
+diff --git a/plugin/ui/services/ChainStore.cpp b/plugin/ui/services/ChainStore.cpp
+index a146a05..67609e1 100644
+--- a/plugin/ui/services/ChainStore.cpp
++++ b/plugin/ui/services/ChainStore.cpp
+@@ -38,6 +38,11 @@ std::string ChainStore::loadTone(const juce::String& toneJson, const std::string
+   return run([&] { return backend_.loadTone(toneJson, targetInsertId); });
+ }
+ 
++std::string ChainStore::addBuiltinEffect(const juce::String& effectKind, int model,
++                                         const std::string& targetInsertId) {
++  return run([&] { return backend_.addBuiltinEffect(effectKind, model, targetInsertId); });
++}
++
+ juce::String ChainStore::loadLocalTonePath(const juce::File& source, const std::string& targetId) {
+   return localLoadResult(run([&] { return backend_.loadLocalTonePath(source, targetId); }));
+ }
+diff --git a/plugin/ui/services/ChainStore.h b/plugin/ui/services/ChainStore.h
+index d808238..7096972 100644
+--- a/plugin/ui/services/ChainStore.h
++++ b/plugin/ui/services/ChainStore.h
+@@ -37,6 +37,8 @@ public:
+   // Actions (each resyncs afterwards)
+   // Add a tone at an insert slot; the new blockId, "" on failure.
+   std::string loadTone(const juce::String& toneJson, const std::string& targetInsertId = {});
++  std::string addBuiltinEffect(const juce::String& effectKind, int model = 0,
++                               const std::string& targetInsertId = {});
+   // Load a local .nam/.wav file or a folder of them ("" = success, else a
+   // user-facing error).
+   juce::String loadLocalTonePath(const juce::File& source, const std::string& targetId);
 diff --git a/plugin/ui/services/HintBus.h b/plugin/ui/services/HintBus.h
 index fdaf3e7..537dbec 100644
 --- a/plugin/ui/services/HintBus.h
@@ -1616,6 +3367,18 @@ index fe122c6..307ecec 100644
    static constexpr const char* kShowPresetPcNumbers = "t3k.showPresetPcNumbers";
    static constexpr const char* kTokens = "t3k_tokens";
    static constexpr const char* kCachedUser = "t3k.cachedUser";
+diff --git a/plugin/ui/testbed/MockBackend.h b/plugin/ui/testbed/MockBackend.h
+index 0d824c5..1508506 100644
+--- a/plugin/ui/testbed/MockBackend.h
++++ b/plugin/ui/testbed/MockBackend.h
+@@ -35,6 +35,7 @@ public:
+   bool resetToDefault() override { return true; }
+ 
+   std::string loadTone(const juce::String&, const std::string&) override { return {}; }
++  std::string addBuiltinEffect(const juce::String&, int, const std::string&) override { return {}; }
+   juce::var loadLocalTonePath(const juce::File&, const std::string&) override;
+   juce::var loadLocalToneUrls(const juce::Array<juce::URL>&, const std::string&) override;
+   bool swapTone(const std::string&, const juce::String&) override { return true; }
 diff --git a/plugin/ui/views/ChainScreen.cpp b/plugin/ui/views/ChainScreen.cpp
 index 1442162..40df26d 100644
 --- a/plugin/ui/views/ChainScreen.cpp
@@ -2553,10 +4316,18 @@ index 8faeb64..b5a1b2e 100644
    std::unique_ptr<BrowsePanel> browsePanel_;
  };
 diff --git a/plugin/ui/views/block/BlockCard.cpp b/plugin/ui/views/block/BlockCard.cpp
-index e3a0261..d86ad69 100644
+index e3a0261..44330b5 100644
 --- a/plugin/ui/views/block/BlockCard.cpp
 +++ b/plugin/ui/views/block/BlockCard.cpp
-@@ -13,7 +13,15 @@
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ 
+ #include "core/CustomIcons.h"
++#include "core/GearGlyphs.h"
+ #include "core/Icons.h"
+ #include "core/KnobScale.h"
+ #include "core/Paint.h"
+@@ -13,7 +14,15 @@
  namespace t3k::ui {
  
  namespace {
@@ -2573,7 +4344,7 @@ index e3a0261..d86ad69 100644
  constexpr int kBodyGap = 24;
  constexpr int kImageSize = 192;
  constexpr int kImageSizeInfo = 160;
-@@ -22,8 +30,8 @@ constexpr int kRailMeterLength = 160;
+@@ -22,8 +31,8 @@ constexpr int kRailMeterLength = 160;
  constexpr int kRailGap = 12;
  constexpr int kNormalizeGap = 10;
  constexpr int kInfoBottomPad = 24;
@@ -2584,7 +4355,120 @@ index e3a0261..d86ad69 100644
  constexpr float kImageBusyOpacity = 0.35f;
  const juce::Colour kNestedTrack(118, 118, 128);
  
-@@ -49,14 +57,16 @@ void pinBottom(juce::Component& child, int columnX, int columnW, int bottom) {
+@@ -43,20 +52,129 @@ Knob::Options trimKnob(const char* label, const KnobScale& scale, float defaultV
+ void pinBottom(juce::Component& child, int columnX, int columnW, int bottom) {
+   child.setTopLeftPosition(columnX + (columnW - child.getWidth()) / 2, bottom - child.getHeight());
+ }
++
++bool builtinHasMod(const ChainItem& block) {
++  if (block.isDelay()) return true;
++  if (block.isReverb()) return block.params.fxModel == 1 || block.params.fxModel == 2;
++  return false;
++}
++
++struct PedalModeMeta {
++  const char* title;
++  const char* subtitle;
++  const char* timeLabel;
++  const char* feedbackLabel;
++  const char* toneLabel;
++  const KnobScale* timeScale;
++  bool hasMod;
++};
++
++PedalModeMeta pedalModeMeta(const ChainItem& block) {
++  const int m = block.params.fxModel;
++  if (block.isDelay()) {
++    if (m == 1) {
++      return {"MXR CARBON COPY", "Analog BBD Delay · 20–600 ms", "Time", "Regen", "Tone",
++              &scales::carbonCopyMs(), true};
++    }
++    return {"BOSS DD-3", "Digital Delay · 12–800 ms", "Time", "F.Back", "Tone",
++            &scales::dd3Ms(), true};
++  }
++  switch (m) {
++    case 0:
++      return {"HOLY GRAIL · SPRING", "EHX Classic Spring Tank", "Pre-Dly", "Decay", "Tone",
++              &scales::percent(), false};
++    case 1:
++      return {"HOLY GRAIL · HALL", "Dattorro Figure-8 Hall", "Pre-Dly", "Decay", "Damp",
++              &scales::percent(), true};
++    case 2:
++      return {"HOLY GRAIL · PLATE", "Dattorro Studio Plate", "Pre-Dly", "Decay", "Damp",
++              &scales::percent(), true};
++    case 3:
++      return {"HOLY GRAIL · REVERSE", "Dual Equal-Power Reverse Swell", "Swell", "Decay", "Tone",
++              &scales::percent(), false};
++    case 4:
++    default:
++      return {"BOSS FRV-1", "'63 Tube Spring Simulation", "Dwell", "Mixer", "Tone",
++              &scales::percent(), false};
++  }
++}
+ }  // namespace
+ 
++class BlockCard::PedalHeader : public juce::Component {
++public:
++  PedalHeader() {
++    if constexpr (design::kCoarsePointer)
++      modBtn_.applyMetrics(kHeaderTextFontPx, kHeaderTextPadX, kHeaderTextBoxH);
++    modBtn_.onClick = [this] {
++      if (onModClick) onModClick();
++    };
++    addChildComponent(modBtn_);
++  }
++
++  void setState(const juce::String& gear, const juce::String& title, const juce::String& subtitle,
++                bool active, bool showMod, bool modOn) {
++    gear_ = gear;
++    title_ = title;
++    subtitle_ = subtitle;
++    active_ = active;
++    showMod_ = showMod;
++    modBtn_.setVisible(showMod);
++    modBtn_.setArmed(modOn);
++    resized();
++    repaint();
++  }
++
++  std::function<void()> onModClick;
++
++  void resized() override {
++    constexpr int padX = 14;
++    modBtn_.setTopLeftPosition(getWidth() - padX - modBtn_.getWidth(),
++                               (getHeight() - modBtn_.getHeight()) / 2);
++  }
++
++  void paint(juce::Graphics& g) override {
++    const auto box = getLocalBounds().toFloat();
++    paint::fill(g, box, 10.0f, theme::kSurfaceRaised);
++    paint::border(g, box, 10.0f, theme::kBorder);
++    constexpr int padX = 14;
++    constexpr int iconSz = design::kCoarsePointer ? 30 : 24;
++    const auto iconBox = juce::Rectangle<float>(static_cast<float>(padX),
++                                                (box.getHeight() - iconSz) * 0.5f,
++                                                static_cast<float>(iconSz),
++                                                static_cast<float>(iconSz));
++    Icons::draw(g, gear::svgFor(gear_), iconBox, active_ ? theme::kBrandYellow : theme::kWhite);
++    const int textLeft = padX + iconSz + 12;
++    const int textRight = showMod_ ? (modBtn_.getX() - 10) : (getWidth() - padX);
++    const int textW = std::max(40, textRight - textLeft);
++    constexpr float titlePx = design::kCoarsePointer ? 16.0f : 14.0f;
++    constexpr float subPx = design::kCoarsePointer ? 12.0f : 11.0f;
++    const int midY = getHeight() / 2;
++    paint::text(g, title_, juce::Rectangle<int>(textLeft, midY - 21, textW, 21),
++                Fonts::sans(titlePx, true), theme::kWhite);
++    paint::text(g, subtitle_, juce::Rectangle<int>(textLeft, midY + 2, textW, 18),
++                Fonts::mono(subPx), theme::kMuted);
++  }
++
++private:
++  ChromeTextButton modBtn_{"MOD", help::Key::fxMod};
++  juce::String gear_, title_, subtitle_;
++  bool active_ = true, showMod_ = false;
++};
++
+ // Calibration gauge: an indicator, not a button. White when the loaded
  // model carries calibration data, GRAY when it doesn't.
  class BlockCard::Indicator : public juce::Component {
  public:
@@ -2603,7 +4487,35 @@ index e3a0261..d86ad69 100644
                  active_ ? theme::kWhite : theme::kGray);
    }
  
-@@ -107,6 +117,12 @@ BlockCard::~BlockCard() {
+@@ -74,6 +192,10 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
+       in_(trimKnob("In", scales::gainDb(), 0.5f, help::Key::blockIn)),
+       out_(trimKnob("Out", scales::gainDb(), 0.5f, help::Key::blockOut)),
+       mix_(trimKnob("Mix", scales::percent(), 1.0f, help::Key::blockMix)),
++      fxTime_(trimKnob("Time", scales::percent(), 0.46f, help::Key::fxTime)),
++      fxFeedback_(trimKnob("Decay", scales::percent(), 0.38f, help::Key::fxFeedback)),
++      fxTone_(trimKnob("Tone", scales::percent(), 0.55f, help::Key::fxTone)),
++      fxModDepth_(trimKnob("Mod", scales::percent(), 0.40f, help::Key::fxModDepth)),
+       image_(services.images),
+       meta_(services.images) {
+   setOpaque(false);
+@@ -90,12 +212,14 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
+   slimFull_ = isSlimSizeFull(block_.params.slimSize);
+   eqOn_ = block_.params.eq.enabled;
+   eqPre_ = block_.params.eq.pre;
++  trailsOn_ = block_.params.trails;
++  fxModOn_ = block_.params.fxModEnabled;
+   syncFromBlock();
+ 
+   // Expand: orphan nothing yet, fetch the latest tone in the background
+   // (metadata re-sync + info pre-warm).
+-  if (!isLocal() && authenticated()) fetchInfo(/*background=*/true);
+-  fetchModels();
++  if (!isLocal() && !isBuiltinFx() && authenticated()) fetchInfo(/*background=*/true);
++  if (!isLocal() && !isBuiltinFx()) fetchModels();
+ 
+   setSize(kWidth, kHeight);
+ }
+@@ -107,17 +231,32 @@ BlockCard::~BlockCard() {
  
  // Construction
  void BlockCard::buildHeader() {
@@ -2612,11 +4524,31 @@ index e3a0261..d86ad69 100644
 +  if constexpr (design::kCoarsePointer) {
 +    pre_.applyMetrics(kHeaderTextFontPx, kHeaderTextPadX, kHeaderTextBoxH);
 +    eq_.applyMetrics(kHeaderTextFontPx, kHeaderTextPadX, kHeaderTextBoxH);
++    trails_.applyMetrics(kHeaderTextFontPx, kHeaderTextPadX, kHeaderTextBoxH);
 +  }
    power_.onClick = [this] {
      enabled_ = !enabled_;
      services_.chain.setBlockParam(block_.blockId, "enabled", enabled_);
-@@ -138,10 +154,13 @@ void BlockCard::buildHeader() {
+     power_.setOn(enabled_);
+     body_.setOff(!enabled_);
++    if (isBuiltinFx()) syncBuiltinFx();
+   };
+   addAndMakeVisible(power_);
+ 
+   calibration_ = std::make_unique<Indicator>();
+   addChildComponent(*calibration_);
+ 
++  trails_.onClick = [this] {
++    trailsOn_ = !trailsOn_;
++    services_.chain.setBlockParam(block_.blockId, "trails", trailsOn_);
++    trails_.setArmed(trailsOn_);
++  };
++  addChildComponent(trails_);
++
+   addAndMakeVisible(eqPill_);
+   eqPill_.setInterceptsMouseClicks(false, true);
+   eqPower_.onClick = [this] {
+@@ -138,10 +277,13 @@ void BlockCard::buildHeader() {
  
    auto viewStyle = SegmentedText::selection();
    viewStyle.track = kNestedTrack.withAlpha(0.24f);
@@ -2632,23 +4564,42 @@ index e3a0261..d86ad69 100644
        viewStyle);
    eqView_->onCellClick = [this](int index) {
      eqViewMode_ = index == 0 ? BlockEqView::View::sliders : BlockEqView::View::graph;
-@@ -175,15 +194,27 @@ void BlockCard::buildBody() {
+@@ -175,15 +317,46 @@ void BlockCard::buildBody() {
    in_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "inputGain", static_cast<double>(v)); };
    out_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "outputGain", static_cast<double>(v)); };
    mix_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "mix", static_cast<double>(v)); };
 -  for (auto* knob : {&in_, &out_, &mix_}) body_.addAndMakeVisible(*knob);
-+  auto setupKnobWrap = [this](juce::Component& wrap, Knob& knob) {
++  auto setupKnobWrap = [this](juce::Component& wrap, Knob& knob, bool startVisible) {
 +    wrap.setInterceptsMouseClicks(false, true);
 +    wrap.setSize(juce::roundToInt(knob.getWidth() * kKnobScale),
 +                 juce::roundToInt(knob.getHeight() * kKnobScale));
 +    knob.setTopLeftPosition(0, 0);
 +    if constexpr (design::kCoarsePointer) knob.setTransform(juce::AffineTransform::scale(kKnobScale));
 +    wrap.addAndMakeVisible(knob);
-+    body_.addAndMakeVisible(wrap);
++    if (startVisible)
++      body_.addAndMakeVisible(wrap);
++    else
++      body_.addChildComponent(wrap);
 +  };
-+  setupKnobWrap(inWrap_, in_);
-+  setupKnobWrap(outWrap_, out_);
-+  setupKnobWrap(mixWrap_, mix_);
++  setupKnobWrap(inWrap_, in_, true);
++  setupKnobWrap(outWrap_, out_, true);
++  setupKnobWrap(mixWrap_, mix_, true);
++
++  fxHeader_ = std::make_unique<PedalHeader>();
++  fxHeader_->onModClick = [this] {
++    fxModOn_ = !fxModOn_;
++    services_.chain.setBlockParam(block_.blockId, "fxModEnabled", fxModOn_);
++    syncBuiltinFx();
++  };
++  body_.addChildComponent(*fxHeader_);
++  fxTime_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "fxTime", static_cast<double>(v)); };
++  fxFeedback_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "fxFeedback", static_cast<double>(v)); };
++  fxTone_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "fxTone", static_cast<double>(v)); };
++  fxModDepth_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "fxModDepth", static_cast<double>(v)); };
++  setupKnobWrap(fxTimeWrap_, fxTime_, false);
++  setupKnobWrap(fxFeedbackWrap_, fxFeedback_, false);
++  setupKnobWrap(fxToneWrap_, fxTone_, false);
++  setupKnobWrap(fxModDepthWrap_, fxModDepth_, false);
  
    normalize_.onClick = [this] {
      normalizeOn_ = !normalizeOn_;
@@ -2662,7 +4613,101 @@ index e3a0261..d86ad69 100644
    body_.addChildComponent(normalizeWrap_);
  
    image_.setCornerRadius(kImageRadius);
-@@ -308,10 +339,14 @@ void BlockCard::syncHeader() {
+@@ -215,7 +388,8 @@ void BlockCard::buildBody() {
+ 
+ // Sync from native
+ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+-  const bool toneChanged = block.tone.id != block_.tone.id || block.tone.local != block_.tone.local;
++  const bool toneChanged = block.tone.id != block_.tone.id || block.tone.local != block_.tone.local ||
++                           block.blockType != block_.blockType;
+   block_ = block;
+   namDownstream_ = namDownstream;
+ 
+@@ -225,6 +399,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+   slimFull_ = isSlimSizeFull(block_.params.slimSize);
+   eqOn_ = block_.params.eq.enabled;
+   eqPre_ = block_.params.eq.pre;
++  trailsOn_ = block_.params.trails;
++  fxModOn_ = block_.params.fxModEnabled;
+ 
+   if (toneChanged) {
+     // Swap: orphan any in-flight fetch, drop the stale payload, refetch.
+@@ -241,8 +417,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+     switchingModel_ = false;
+     // With the info panel already open (swap from the detail view) the fetch
+     // runs foreground so its loading / error UI behaves as before.
+-    if (!isLocal() && authenticated()) fetchInfo(/*background=*/!showInfo_);
+-    fetchModels();
++    if (!isLocal() && !isBuiltinFx() && authenticated()) fetchInfo(/*background=*/!showInfo_);
++    if (!isLocal() && !isBuiltinFx()) fetchModels();
+   }
+   syncFromBlock();
+ }
+@@ -260,7 +436,12 @@ void BlockCard::syncFromBlock() {
+   // (The knob's default is fixed at construction, so the reset hook covers
+   // the IR case.)
+   mix_.onReset = nullptr;
+-  if (block_.irLong) {
++  if (isBuiltinFx()) {
++    mix_.onReset = [this] {
++      mix_.setValue(0.35f);
++      services_.chain.setBlockParam(block_.blockId, "mix", 0.35);
++    };
++  } else if (block_.irLong) {
+     mix_.onReset = [this] {
+       mix_.setValue(0.5f);
+       services_.chain.setBlockParam(block_.blockId, "mix", 0.5);
+@@ -286,12 +467,49 @@ void BlockCard::syncFromBlock() {
+     eqEditor_->setSampleRate(services_.chain.state().sampleRate);
+   }
+ 
++  if (isBuiltinFx()) syncBuiltinFx();
++  updateBodyVisibility();
+   syncHeader();
+   syncMeta();
+   syncModelSelect();
+   resized();
+ }
+ 
++void BlockCard::syncBuiltinFx() {
++  if (!isBuiltinFx()) return;
++  const auto m = pedalModeMeta(block_);
++  fxTime_.setLabelText(m.timeLabel);
++  fxTime_.setScale(m.timeScale);
++  fxFeedback_.setLabelText(m.feedbackLabel);
++  fxTone_.setLabelText(m.toneLabel);
++  fxTime_.setValue(static_cast<float>(block_.params.fxTime));
++  fxFeedback_.setValue(static_cast<float>(block_.params.fxFeedback));
++  fxTone_.setValue(static_cast<float>(block_.params.fxTone));
++  fxModDepth_.setValue(static_cast<float>(block_.params.fxModDepth));
++  fxModDepthWrap_.setOff(!fxModOn_);
++  if (fxHeader_) {
++    fxHeader_->setState(block_.tone.gear, m.title, m.subtitle, enabled_, m.hasMod, fxModOn_);
++  }
++}
++
++void BlockCard::updateBodyVisibility() {
++  const auto view = body();
++  const bool builtin = isBuiltinFx();
++  if (eqEditor_) eqEditor_->setVisible(view == Body::eq);
++  for (auto* c : std::initializer_list<juce::Component*>{&inMeter_, &outMeter_, &inWrap_, &outWrap_, &mixWrap_, &selectWrap_})
++    c->setVisible(view == Body::tone);
++  normalizeWrap_.setVisible(view == Body::tone && isNam() &&
++                            services_.prefs.getBool(UiPrefs::kShowBlockNormalizeControl, false));
++  imageFrame_.setVisible(view != Body::eq && !builtin);
++  meta_.setVisible(view != Body::eq && !builtin);
++  const bool showFx = (view == Body::tone && builtin);
++  if (fxHeader_) fxHeader_->setVisible(showFx);
++  fxTimeWrap_.setVisible(showFx);
++  fxFeedbackWrap_.setVisible(showFx);
++  fxToneWrap_.setVisible(showFx);
++  fxModDepthWrap_.setVisible(showFx && builtinHasMod(block_));
++}
++
+ void BlockCard::syncHeader() {
+   // NAM size chrome: with per-block choice on, the LITE/FULL toggle; off,
+   // a locked chip that only appears when the block differs from the default.
+@@ -308,10 +526,14 @@ void BlockCard::syncHeader() {
    if (signature != sizeSignature_) {
      sizeSignature_ = signature;
      size_.reset();
@@ -2678,7 +4723,7 @@ index e3a0261..d86ad69 100644
        size_->onCellClick = [this](int index) {
          slimFull_ = index == 1;
          services_.chain.setBlockSlimSize(block_.blockId, slimFull_ ? kSlimSizeFull : kSlimSizeLite);
-@@ -322,7 +357,7 @@ void BlockCard::syncHeader() {
+@@ -322,7 +544,7 @@ void BlockCard::syncHeader() {
        // the setting.
        size_ = std::make_unique<SegmentedText>(
            std::vector<SegmentedText::Cell>{{slimFull_ ? "FULL" : "LITE", help::Key::blockSizeChip}},
@@ -2687,16 +4732,55 @@ index e3a0261..d86ad69 100644
        size_->setInteractive(false);
      }
      if (size_) addAndMakeVisible(*size_);
-@@ -461,7 +496,7 @@ void BlockCard::setShowInfo(bool show) {
+@@ -333,6 +555,9 @@ void BlockCard::syncHeader() {
+   calibration_->setVisible(showCalibration);
+   calibration_->set(block_.inputLevelDbu.has_value());
+ 
++  trails_.setVisible(isBuiltinFx());
++  trails_.setArmed(trailsOn_);
++
+   // EQ is shaping this block's audio: powered and not flat. Optimistic power
+   // so the header glow reacts to the toggle immediately.
+   eq_.setArmed(eqOn_ && !block_.params.eq.isFlat());
+@@ -380,7 +605,7 @@ void BlockCard::syncModelSelect() {
+     for (const auto& m : models_) options.push_back({juce::String(m.id), m.name});
+   }
+   select_.setOptions(std::move(options));
+-  select_.setValue(juce::String(block_.activeModelId));
++  select_.setValue(juce::String(isBuiltinFx() ? block_.params.fxModel : block_.activeModelId));
+   select_.setTotalCount(isLocal() ? static_cast<int>(block_.tone.models.size()) : block_.tone.catalogModelCount());
+   select_.setLoading(modelsLoading_);
+   // Switching catalog models re-downloads through native with a Bearer
+@@ -459,14 +684,7 @@ void BlockCard::setShowInfo(bool show) {
+ }
+ 
  void BlockCard::setBodyView() {
-   const auto view = body();
-   if (eqEditor_) eqEditor_->setVisible(view == Body::eq);
+-  const auto view = body();
+-  if (eqEditor_) eqEditor_->setVisible(view == Body::eq);
 -  for (auto* c : std::initializer_list<juce::Component*>{&inMeter_, &outMeter_, &in_, &out_, &mix_, &selectWrap_})
-+  for (auto* c : std::initializer_list<juce::Component*>{&inMeter_, &outMeter_, &inWrap_, &outWrap_, &mixWrap_, &selectWrap_})
-     c->setVisible(view == Body::tone);
-   normalizeWrap_.setVisible(view == Body::tone && isNam() &&
-                             services_.prefs.getBool(UiPrefs::kShowBlockNormalizeControl, false));
-@@ -543,33 +578,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+-    c->setVisible(view == Body::tone);
+-  normalizeWrap_.setVisible(view == Body::tone && isNam() &&
+-                            services_.prefs.getBool(UiPrefs::kShowBlockNormalizeControl, false));
+-  imageFrame_.setVisible(view != Body::eq);
+-  meta_.setVisible(view != Body::eq);
++  updateBodyVisibility();
+   syncHeader();
+   syncMeta();
+   setSize(kWidth, preferredHeight());
+@@ -510,7 +728,11 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+     centreAt(*size_, x);
+     x += size_->getWidth() + kHeaderGap;
+   }
+-  if (calibration_->isVisible()) centreAt(*calibration_, x);
++  if (calibration_->isVisible()) {
++    centreAt(*calibration_, x);
++    x += calibration_->getWidth() + kHeaderGap;
++  }
++  if (trails_.isVisible()) centreAt(trails_, x);
+ 
+   // Right cluster, laid right to left; EQ stays rightmost in its pill so
+   // opening grows left only.
+@@ -543,33 +765,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
  
  void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
    const auto content = body.reduced(kBodyPadding);
@@ -2739,8 +4823,89 @@ index e3a0261..d86ad69 100644
  
    // Centre column: artwork + meta on top, the picker spanning the bottom.
    const int centreX = x + knobW + kBodyGap;
+@@ -577,15 +799,35 @@ void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
+   selectWrap_.setBounds(centreX, bottom - kSelectHeight, centreW, kSelectHeight);
+   select_.setBounds(selectWrap_.getLocalBounds());
+ 
+-  const int metaX = centreX + kImageSize + kBodyGap;
+-  const int metaW = centreW - kImageSize - kBodyGap;
+-  const int metaH = meta_.heightFor(metaW);
+-  const int rowH = std::max(kImageSize, metaH);
+-  imageFrame_.setBounds(centreX, content.getY() + (rowH - kImageSize) / 2, kImageSize, kImageSize);
+-  meta_.setBounds(metaX, content.getY() + (rowH - metaH) / 2, metaW, metaH);
+-  image_.setBounds(imageFrame_.getLocalBounds());
+-  loading_.setCentrePosition(imageFrame_.getLocalBounds().getCentre());
+-  retry_.setCentrePosition(imageFrame_.getLocalBounds().getCentre());
++  if (isBuiltinFx()) {
++    constexpr int kPedalHeaderH = design::kCoarsePointer ? 56 : 44;
++    if (fxHeader_) fxHeader_->setBounds(centreX, content.getY(), centreW, kPedalHeaderH);
++    const int knobRowTop = content.getY() + kPedalHeaderH;
++    const int knobRowBottom = selectWrap_.getY();
++    const int knobH = fxTimeWrap_.getHeight();
++    const int knobY = knobRowTop + std::max(0, (knobRowBottom - knobRowTop - knobH) / 2);
++    const bool hasMod = builtinHasMod(block_);
++    const int count = hasMod ? 4 : 3;
++    const int slotW = centreW / count;
++    auto placeKnob = [&](juce::Component& wrap, int idx) {
++      const int colX = centreX + idx * slotW + (slotW - wrap.getWidth()) / 2;
++      wrap.setTopLeftPosition(colX, knobY);
++    };
++    placeKnob(fxTimeWrap_, 0);
++    placeKnob(fxFeedbackWrap_, 1);
++    placeKnob(fxToneWrap_, 2);
++    if (hasMod) placeKnob(fxModDepthWrap_, 3);
++  } else {
++    const int metaX = centreX + kImageSize + kBodyGap;
++    const int metaW = centreW - kImageSize - kBodyGap;
++    const int metaH = meta_.heightFor(metaW);
++    const int rowH = std::max(kImageSize, metaH);
++    imageFrame_.setBounds(centreX, content.getY() + (rowH - kImageSize) / 2, kImageSize, kImageSize);
++    meta_.setBounds(metaX, content.getY() + (rowH - metaH) / 2, metaW, metaH);
++    image_.setBounds(imageFrame_.getLocalBounds());
++    loading_.setCentrePosition(imageFrame_.getLocalBounds().getCentre());
++    retry_.setCentrePosition(imageFrame_.getLocalBounds().getCentre());
++  }
+ }
+ 
+ int BlockCard::layoutInfoBody(juce::Rectangle<int> body) {
+@@ -626,7 +868,7 @@ void BlockCard::paintOverChildren(juce::Graphics& g) {
+ 
+ // TONE3000
+ void BlockCard::fetchInfo(bool background) {
+-  if (!authenticated()) return;
++  if (isLocal() || isBuiltinFx() || !authenticated()) return;
+   if (!background) {
+     infoLoading_ = true;
+     infoError_.clear();
+@@ -660,7 +902,7 @@ void BlockCard::fetchInfo(bool background) {
+ }
+ 
+ void BlockCard::fetchModels() {
+-  if (isLocal() || !authenticated()) return;
++  if (isLocal() || isBuiltinFx() || !authenticated()) return;
+   modelsLoading_ = true;
+   syncModelSelect();
+   services_.session.listToneModels(
+@@ -712,6 +954,17 @@ void BlockCard::toggleFavorite() {
+ void BlockCard::switchModel(const juce::String& idText) {
+   if (switchingModel_) return;
+   const int newId = idText.getIntValue();
++  if (isBuiltinFx()) {
++    if (newId < 0 || newId == block_.params.fxModel) return;
++    block_.params.fxModel = newId;
++    block_.activeModelId = newId;
++    services_.chain.setBlockParam(block_.blockId, "fxModel", static_cast<double>(newId));
++    syncBuiltinFx();
++    updateBodyVisibility();
++    syncModelSelect();
++    resized();
++    return;
++  }
+   if (newId == 0 || newId == block_.activeModelId) return;
+ 
+   // Native only stores the active model, so the switch carries the model
 diff --git a/plugin/ui/views/block/BlockCard.h b/plugin/ui/views/block/BlockCard.h
-index 6074e6a..ca032e7 100644
+index 6074e6a..621f6c9 100644
 --- a/plugin/ui/views/block/BlockCard.h
 +++ b/plugin/ui/views/block/BlockCard.h
 @@ -20,6 +20,7 @@
@@ -2762,7 +4927,38 @@ index 6074e6a..ca032e7 100644
    static constexpr int kBodyPadding = 16;
    static constexpr int kHeight = kHeaderHeight + kBodyHeight;
    static constexpr int kRadius = 16;
-@@ -132,6 +133,7 @@ private:
+@@ -73,6 +74,7 @@ public:
+ private:
+   enum class Body { tone, eq, info };
+   class Indicator;
++  class PedalHeader;
+ 
+   // ToneSession::Listener / UiPrefs::Listener
+   void sessionChanged() override;
+@@ -88,11 +90,14 @@ private:
+   void syncHeader();
+   void syncMeta();
+   void syncModelSelect();
++  void syncBuiltinFx();
++  void updateBodyVisibility();
+   void setBodyView();
+   void setShowEq(bool show);
+   void setShowInfo(bool show);
+ 
+   bool isNam() const { return block_.tone.isNam(); }
++  bool isBuiltinFx() const { return block_.isBuiltinFx(); }
+   bool isLocal() const { return block_.tone.local; }
+   bool authenticated() const { return services_.session.authenticated(); }
+   bool modelBusy() const { return block_.modelLoading || (!block_.loaded && !block_.loadFailed); }
+@@ -118,6 +123,7 @@ private:
+   std::unique_ptr<SegmentedText> size_;
+   int sizeSignature_ = -1;
+   std::unique_ptr<Indicator> calibration_;
++  ChromeTextButton trails_{"TRAILS", help::Key::fxTrails};
+   juce::Component eqPill_;
+   ChromeIconButton eqPower_{Icon::Power, ChromeIconButton::Tone::power, help::Key::eqPower};
+   DimGroup preGroup_;
+@@ -132,6 +138,7 @@ private:
    // Body (tone / info views live in `body_`, which dims while bypassed)
    DimGroup body_;
    LiveDotMeter inMeter_, outMeter_;
@@ -2770,6 +4966,23 @@ index 6074e6a..ca032e7 100644
    Knob in_, out_, mix_;
    juce::Component normalizeWrap_;
    ChromeIconButton normalize_{Icon::Equal, ChromeIconButton::Tone::power, help::Key::blockNormalize};
+@@ -143,11 +150,16 @@ private:
+   juce::Component selectWrap_;
+   ModelSelect select_;
+   BusyOverlay infoBusy_{BusyOverlay::Align::centre};
++  std::unique_ptr<PedalHeader> fxHeader_;
++  juce::Component fxTimeWrap_, fxFeedbackWrap_, fxToneWrap_;
++  DimGroup fxModDepthWrap_;
++  Knob fxTime_, fxFeedback_, fxTone_, fxModDepth_;
+   std::unique_ptr<BlockEqView> eqEditor_;
+ 
+   // Optimistic UI state
+   bool enabled_ = true, normalizeOn_ = true, slimFull_ = false;
+   bool eqOn_ = true, eqPre_ = false;
++  bool trailsOn_ = true, fxModOn_ = false;
+   bool showEq_ = false, showInfo_ = false;
+   BlockEqView::View eqViewMode_ = BlockEqView::View::sliders;
+   bool switchingModel_ = false;
 diff --git a/plugin/ui/views/block/BlockDetail.cpp b/plugin/ui/views/block/BlockDetail.cpp
 index 13ebf36..7ae7418 100644
 --- a/plugin/ui/views/block/BlockDetail.cpp
@@ -2786,8 +4999,192 @@ index 13ebf36..7ae7418 100644
  }
  
  }  // namespace t3k::ui
+diff --git a/plugin/ui/views/gallery/AddTile.cpp b/plugin/ui/views/gallery/AddTile.cpp
+index 32258ec..7b03f0e 100644
+--- a/plugin/ui/views/gallery/AddTile.cpp
++++ b/plugin/ui/views/gallery/AddTile.cpp
+@@ -1,13 +1,52 @@
+ #include "AddTile.h"
+ 
+ #include "GalleryGeometry.h"
++#include "core/Design.h"
++#include "core/Fonts.h"
+ #include "core/Help.h"
+ #include "core/Icons.h"
+ #include "core/Paint.h"
+ #include "core/Theme.h"
++#include "widgets/Clickable.h"
+ 
+ namespace t3k::ui {
+ 
++namespace {
++constexpr int kFxMargin = design::kCoarsePointer ? 12 : 10;
++constexpr int kFxW = design::kCoarsePointer ? 58 : 42;
++constexpr int kFxH = design::kCoarsePointer ? 34 : 24;
++constexpr float kFxCorner = 6.0f;
++constexpr float kFxFontPx = design::kCoarsePointer ? 15.0f : 11.5f;
++}  // namespace
++
++class AddTile::FxCornerButton : public Clickable {
++public:
++  FxCornerButton() : Clickable("Built-in FX") {
++    setHelpText(help::text(help::Key::addBuiltinFx));
++    setMouseCursor(juce::MouseCursor::PointingHandCursor);
++    setViewportIgnoreDragFlag(true);
++    setSize(kFxW, kFxH);
++  }
++
++  void paintButton(juce::Graphics& g, bool highlighted, bool down) override {
++    const auto box = getLocalBounds().toFloat();
++    const auto bg = down        ? theme::kWhite.withAlpha(0.22f)
++                    : highlighted ? theme::kSurfaceRaised.brighter(0.18f)
++                                  : theme::kSurface;
++    const auto border = highlighted || down ? theme::kWhite.withAlpha(0.75f) : theme::kBorder;
++    paint::fill(g, box, kFxCorner, bg);
++    paint::border(g, box, kFxCorner, border, 1.0f);
++
++    const float iconSize = design::kCoarsePointer ? 14.0f : 10.0f;
++    auto inner = box.reduced(design::kCoarsePointer ? 8.0f : 6.0f, 0.0f);
++    auto plusBox = inner.removeFromLeft(iconSize).withSizeKeepingCentre(iconSize, iconSize);
++    Icons::draw(g, Icon::Plus, plusBox, theme::kWhite, 2.2f);
++    inner.removeFromLeft(2.0f);
++    paint::text(g, "FX", inner, Fonts::mono(kFxFontPx, true), theme::kWhite,
++                juce::Justification::centred);
++  }
++};
++
+ AddTile::Routing AddTile::routingFor(int index, int count) {
+   if (count <= 1) return Routing::none;
+   if (index == 0) return Routing::right;
+@@ -16,9 +55,17 @@ AddTile::Routing AddTile::routingFor(int index, int count) {
+ }
+ 
+ AddTile::AddTile(Services& services, std::string blockId, int size)
+-    : GalleryTile(services, std::move(blockId), size) {
++    : GalleryTile(services, std::move(blockId), size),
++      fxBtn_(std::make_unique<FxCornerButton>()) {
+   setHelpText(help::text(help::Key::addTile));
+   setTitle("Add Tone");
++  fxBtn_->onClick = [this] { openFxMenu(); };
++  addAndMakeVisible(*fxBtn_);
++  resized();
++}
++
++AddTile::~AddTile() {
++  if (fxMenu_ != nullptr) fxMenu_->close();
+ }
+ 
+ void AddTile::setRouting(Routing routing) {
+@@ -33,8 +80,45 @@ void AddTile::open() {
+   if (onAdd) onAdd(blockId());
+ }
+ 
++void AddTile::dropArmedChanged(bool) { syncFxButton(); }
++void AddTile::travellingChanged(bool) { syncFxButton(); }
++
++void AddTile::syncFxButton() {
++  if (fxBtn_) fxBtn_->setVisible(!dropArmed() && !travelling());
++}
++
++void AddTile::openFxMenu() {
++  if (auto* old = fxMenu_.release()) {
++    old->close();
++    juce::MessageManager::callAsync([old] { delete old; });
++  }
++  std::vector<ContextMenu::Item> items{
++      {"Delay · Boss DD-3", Icon::Plus, help::Key::fxModel,
++       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "delay", 0); }},
++      {"Delay · MXR Carbon Copy", Icon::Plus, help::Key::fxModel,
++       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "delay", 1); }},
++      {"Reverb · EHX Holy Grail Max", Icon::Plus, help::Key::fxModel,
++       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "reverb", 0); }},
++      {"Reverb · Boss FRV-1 ('63 Spring)", Icon::Plus, help::Key::fxModel,
++       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "reverb", 4); }},
++  };
++  fxMenu_ = std::make_unique<ContextMenu>(std::move(items));
++  if (fxBtn_)
++    fxMenu_->openAtPoint(*this, fxBtn_->getBounds().getBottomLeft().translated(-4, 2));
++  else
++    fxMenu_->openAtPoint(*this, {getWidth() - kFxW - kFxMargin, kFxH + kFxMargin});
++}
++
+ std::vector<ContextMenu::Item> AddTile::menuItems() {
+   std::vector<ContextMenu::Item> items{
++      {"Delay · Boss DD-3", Icon::Plus, help::Key::fxModel,
++       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "delay", 0); }},
++      {"Delay · MXR Carbon Copy", Icon::Plus, help::Key::fxModel,
++       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "delay", 1); }},
++      {"Reverb · EHX Holy Grail Max", Icon::Plus, help::Key::fxModel,
++       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "reverb", 0); }},
++      {"Reverb · Boss FRV-1 ('63 Spring)", Icon::Plus, help::Key::fxModel,
++       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "reverb", 4); }},
+       {"Paste", Icon::ClipboardPaste, help::Key::pasteBlock,
+        [this] { if (onPaste) onPaste(blockId()); }, /*disabled=*/!canPaste_},
+   };
+@@ -42,6 +126,11 @@ std::vector<ContextMenu::Item> AddTile::menuItems() {
+   return items;
+ }
+ 
++void AddTile::resized() {
++  if (fxBtn_)
++    fxBtn_->setBounds(getWidth() - kFxMargin - kFxW, kFxMargin, kFxW, kFxH);
++}
++
+ void AddTile::paint(juce::Graphics& g) {
+   const auto box = getLocalBounds().toFloat();
+   const bool armed = dropArmed();
+diff --git a/plugin/ui/views/gallery/AddTile.h b/plugin/ui/views/gallery/AddTile.h
+index f6c0e13..31c4ba2 100644
+--- a/plugin/ui/views/gallery/AddTile.h
++++ b/plugin/ui/views/gallery/AddTile.h
+@@ -1,7 +1,8 @@
+ // The insert slot as a dashed add tile (GalleryBlock.tsx AddTile), sortable
+ // so the insert point can be repositioned within its lane like any block.
+ // Routing lines continue the lane's connector line through to the plus
+-// circle. Also the drop zone for local .nam / IR .wav files.
++// circle. Also the drop zone for local .nam / IR .wav files, plus an
++// independent top-right FX corner shortcut for built-in Delay / Reverb pedals.
+ #pragma once
+ 
+ #include "GalleryTile.h"
+@@ -16,6 +17,7 @@ public:
+   static Routing routingFor(int index, int count);
+ 
+   AddTile(Services& services, std::string blockId, int size);
++  ~AddTile() override;
+ 
+   void setRouting(Routing routing);
+   // Paste the copied block into this slot; unset while there's nothing valid
+@@ -24,16 +26,27 @@ public:
+ 
+   std::function<void(const std::string& insertBlockId)> onAdd;
+   std::function<void(const std::string& insertBlockId)> onPaste;
++  std::function<void(const std::string& insertBlockId, const juce::String& effectKind, int model)>
++      onAddBuiltin;
+ 
+   void paint(juce::Graphics& g) override;
++  void resized() override;
+ 
+ protected:
+   void open() override;
+   std::vector<ContextMenu::Item> menuItems() override;
++  void dropArmedChanged(bool armed) override;
++  void travellingChanged(bool travelling) override;
+ 
+ private:
++  class FxCornerButton;
++  void openFxMenu();
++  void syncFxButton();
++
+   Routing routing_ = Routing::none;
+   bool canPaste_ = false;
++  std::unique_ptr<FxCornerButton> fxBtn_;
++  std::unique_ptr<ContextMenu> fxMenu_;
+ };
+ 
+ }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/ChainView.cpp b/plugin/ui/views/gallery/ChainView.cpp
-index 24177d8..a7ec50e 100644
+index 24177d8..9f768c5 100644
 --- a/plugin/ui/views/gallery/ChainView.cpp
 +++ b/plugin/ui/views/gallery/ChainView.cpp
 @@ -4,6 +4,7 @@
@@ -2807,7 +5204,17 @@ index 24177d8..a7ec50e 100644
  
  template <typename T>
  void arrayMove(std::vector<T>& v, int from, int to) {
-@@ -109,7 +110,17 @@ ChainView::ChainView(Services& services)
+@@ -98,6 +99,9 @@ ChainView::ChainView(Services& services)
+     l->onOpen = [this](const std::string& id) { if (onOpenBlock) onOpenBlock(id); };
+     l->onSwap = [this, side](const std::string& id) { if (onSelectTone) onSelectTone(side, id); };
+     l->onAdd = [this, side](const std::string& id) { if (onSelectTone) onSelectTone(side, id); };
++    l->onAddBuiltin = [this](const std::string& id, const juce::String& kind, int model) {
++      services_.chain.addBuiltinEffect(kind, model, id);
++    };
+     l->onPaste = [this, side](int index) { services_.chain.pasteBlock(side, index); };
+     l->onSetBranch = [this, side](const std::string& after) { services_.chain.setBranch(side, after); };
+     l->onClearBranch = [this] { services_.chain.clearBranch(); };
+@@ -109,7 +113,17 @@ ChainView::ChainView(Services& services)
  
  ChainView::~ChainView() { services_.chain.removeListener(this); }
  
@@ -2826,7 +5233,7 @@ index 24177d8..a7ec50e 100644
  
  // State
  void ChainView::chainChanged(const ChainState&) { syncFromNative(); }
-@@ -180,6 +191,9 @@ void ChainView::resized() {
+@@ -180,6 +194,9 @@ void ChainView::resized() {
    if (stereo()) rail_.setBounds(area.removeFromLeft(StereoPanRail::kWidth).withSizeKeepingCentre(
        StereoPanRail::kWidth, rail_.getHeight()));
    scroller_->setBounds(area);
@@ -2836,7 +5243,7 @@ index 24177d8..a7ec50e 100644
    layoutColumn();
  }
  
-@@ -241,7 +255,7 @@ void ChainView::paint(juce::Graphics& g) {
+@@ -241,7 +258,7 @@ void ChainView::paint(juce::Graphics& g) {
    // first tile (the lane's edge-fade inset).
    const auto font = Fonts::mono(kTitleSize);
    const int x = scroller_->getX() + gallery::kEdgeFadeWidth;
@@ -2874,11 +5281,98 @@ index 8dcc86e..14ffe83 100644
  
  // Lucide's circle-plus draws its circle at r=10 inside the 24-unit viewBox,
  // so the visible ring sits 2/24 of the rendered size in from the icon's
+diff --git a/plugin/ui/views/gallery/GalleryLane.cpp b/plugin/ui/views/gallery/GalleryLane.cpp
+index d5bd789..350e20a 100644
+--- a/plugin/ui/views/gallery/GalleryLane.cpp
++++ b/plugin/ui/views/gallery/GalleryLane.cpp
+@@ -143,6 +143,9 @@ void GalleryLane::adoptTile(std::unique_ptr<GalleryTile> tile) {
+ void GalleryLane::wire(GalleryTile& tile) {
+   if (auto* add = dynamic_cast<AddTile*>(&tile)) {
+     add->onAdd = [this](const std::string& id) { if (onAdd) onAdd(id); };
++    add->onAddBuiltin = [this](const std::string& id, const juce::String& kind, int model) {
++      if (onAddBuiltin) onAddBuiltin(id, kind, model);
++    };
+     add->onPaste = [this](const std::string& id) {
+       if (onPaste) onPaste(indexOf(id));
+     };
+diff --git a/plugin/ui/views/gallery/GalleryLane.h b/plugin/ui/views/gallery/GalleryLane.h
+index a2e055f..1ff14c4 100644
+--- a/plugin/ui/views/gallery/GalleryLane.h
++++ b/plugin/ui/views/gallery/GalleryLane.h
+@@ -50,6 +50,8 @@ public:
+   int indexOf(const std::string& blockId) const;
+ 
+   std::function<void(const std::string& blockId)> onOpen, onSwap, onAdd;
++  std::function<void(const std::string& blockId, const juce::String& effectKind, int model)>
++      onAddBuiltin;
+   std::function<void(int index)> onPaste;
+   std::function<void(const std::string& afterBlockId)> onSetBranch;
+   std::function<void()> onClearBranch;
 diff --git a/plugin/ui/views/gallery/ToneTile.cpp b/plugin/ui/views/gallery/ToneTile.cpp
-index f7c9939..6e43e76 100644
+index f7c9939..e595282 100644
 --- a/plugin/ui/views/gallery/ToneTile.cpp
 +++ b/plugin/ui/views/gallery/ToneTile.cpp
-@@ -127,11 +127,11 @@ void ToneTile::resized() {
+@@ -1,6 +1,7 @@
+ #include "ToneTile.h"
+ 
+ #include "GalleryGeometry.h"
++#include "core/Fonts.h"
+ #include "core/Help.h"
+ #include "core/Icons.h"
+ #include "core/Paint.h"
+@@ -58,12 +59,48 @@ ToneTile::~ToneTile() {
+   removeMouseListener(&hover_);
+ }
+ 
++static juce::String builtinDisplayTitle(const ChainItem& block) {
++  if (block.isDelay())
++    return block.params.fxModel == 1 ? "MXR Carbon Copy" : "Boss DD-3";
++  if (block.isReverb()) {
++    switch (block.params.fxModel) {
++      case 0: return "Holy Grail · Spring";
++      case 1: return "Holy Grail · Hall";
++      case 2: return "Holy Grail · Plate";
++      case 3: return "Holy Grail · Reverse";
++      case 4: return "Boss FRV-1";
++      default: return "Built-in Reverb";
++    }
++  }
++  return block.tone.title;
++}
++
++static juce::String builtinChipLabel(const ChainItem& block) {
++  if (block.isDelay())
++    return block.params.fxModel == 1 ? "CARBON COPY" : "DD-3 DELAY";
++  if (block.isReverb()) {
++    switch (block.params.fxModel) {
++      case 0: return "HG SPRING";
++      case 1: return "HG HALL";
++      case 2: return "HG PLATE";
++      case 3: return "HG REVERSE";
++      case 4: return "FRV-1";
++      default: return "REVERB";
++    }
++  }
++  return {};
++}
++
+ void ToneTile::setBlock(const ChainItem& block) {
+   block_ = block;
+   enabled_ = block.params.enabled;
+-  setHelpText(help::toneTile(block.tone.title));
+-  setTitle(block.tone.title);
+-  image_.setTone(block.tone.image, block.tone.gear, block.tone.local, kGlyphSize);
++  const auto displayTitle = block.isBuiltinFx() ? builtinDisplayTitle(block) : block.tone.title;
++  setHelpText(help::toneTile(displayTitle));
++  setTitle(displayTitle);
++  const auto gear = block.isDelay() ? juce::String("delay")
++                                    : (block.isReverb() ? juce::String("reverb") : block.tone.gear);
++  image_.setTone(block.isBuiltinFx() ? juce::String() : block.tone.image, gear,
++                 block.isBuiltinFx() || block.tone.local, kGlyphSize);
+   syncState();
+ }
+ 
+@@ -127,11 +164,11 @@ void ToneTile::resized() {
  
    chrome_.setBounds(box.withHeight(kChromeHeight));
    const int y = kChromePad;
@@ -2895,6 +5389,33 @@ index f7c9939..6e43e76 100644
  
    ledSlot_.setTopLeftPosition(getWidth() - kLedInset - BlockLed::kSize,
                                getHeight() - kLedInset - BlockLed::kSize);
+@@ -146,9 +183,25 @@ void ToneTile::paint(juce::Graphics& g) {
+ }
+ 
+ void ToneTile::paintOverChildren(juce::Graphics& g) {
+-  if (dropArmed())
++  if (dropArmed()) {
+     paint::dashedBorder(g, getLocalBounds().toFloat(), gallery::kTileCorner,
+                         gallery::kFileDropBorder, gallery::kAddTileBorderWidth);
++    return;
++  }
++  if (block_.isBuiltinFx()) {
++    const auto chip = builtinChipLabel(block_);
++    const float fontPx = design::kCoarsePointer ? 13.0f : 10.5f;
++    const auto font = Fonts::mono(fontPx, true);
++    const int padX = design::kCoarsePointer ? 10 : 7;
++    const int chipH = design::kCoarsePointer ? 24 : 18;
++    const int chipW = std::min(getWidth() - 32, juce::roundToInt(Fonts::width(font, chip)) + padX * 2);
++    const auto r = juce::Rectangle<float>(10.0f, static_cast<float>(getHeight() - 10 - chipH),
++                                          static_cast<float>(chipW), static_cast<float>(chipH));
++    paint::fill(g, r, 5.0f, juce::Colours::black.withAlpha(0.68f));
++    paint::border(g, r, 5.0f, theme::kBorder, 1.0f);
++    paint::text(g, chip, r, font, enabled_ ? theme::kWhite : theme::kMuted,
++                juce::Justification::centred);
++  }
+ }
+ 
+ }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/ToneTile.h b/plugin/ui/views/gallery/ToneTile.h
 index 2eec71f..2092b1d 100644
 --- a/plugin/ui/views/gallery/ToneTile.h
@@ -3060,6 +5581,41 @@ index 74967fc..84c542d 100644
    juce::String label_;
    bool armed_ = false, open_ = false;
  };
+diff --git a/plugin/ui/widgets/ContextMenu.cpp b/plugin/ui/widgets/ContextMenu.cpp
+index f971a07..757650e 100644
+--- a/plugin/ui/widgets/ContextMenu.cpp
++++ b/plugin/ui/widgets/ContextMenu.cpp
+@@ -22,8 +22,11 @@ ContextMenu::ContextMenu(std::vector<Item> items) {
+     addAndMakeVisible(*row);
+     rows_.push_back(std::move(row));
+   }
++  int width = kWidth;
++  for (const auto& row : rows_)
++    width = std::max(width, row->preferredWidth() + (kBorder + kPad) * 2);
+   const int inner = MenuRow::kContext.height * static_cast<int>(rows_.size());
+-  setSize(kWidth, kBorder * 2 + kPad * 2 + inner);
++  setSize(width, kBorder * 2 + kPad * 2 + inner);
+ }
+ 
+ ContextMenu::~ContextMenu() = default;
+diff --git a/plugin/ui/widgets/Knob.h b/plugin/ui/widgets/Knob.h
+index 6bb4548..f1259f6 100644
+--- a/plugin/ui/widgets/Knob.h
++++ b/plugin/ui/widgets/Knob.h
+@@ -86,6 +86,13 @@ public:
+   // Detents on or off at runtime (the pitch deck's STEP toggle). Applies to the
+   // next emitted value; the owner snaps the current one if it wants to.
+   void setSteps(std::optional<int> steps) { options_.steps = steps; }
++  void setLabelText(const juce::String& label) {
++    if (options_.label == label) return;
++    options_.label = label;
++    setTitle(label);
++    repaint();
++  }
++  void setScale(const KnobScale* scale) { options_.scale = scale ? scale : &scales::percent(); }
+ 
+   // Every emitted value: drag steps, typed entries, resets.
+   std::function<void(float)> onChange;
 diff --git a/plugin/ui/widgets/ModelSelect.cpp b/plugin/ui/widgets/ModelSelect.cpp
 index 1a4cf5a..5c778e4 100644
 --- a/plugin/ui/widgets/ModelSelect.cpp
