@@ -1738,7 +1738,7 @@ index 1f8373b..f4c1a36 100644
        }
      }
 diff --git a/plugin/src/ProcessorChain.cpp b/plugin/src/ProcessorChain.cpp
-index 8262dde..e0da2ff 100644
+index 8262dde..44c9018 100644
 --- a/plugin/src/ProcessorChain.cpp
 +++ b/plugin/src/ProcessorChain.cpp
 @@ -334,6 +334,132 @@ std::string TONE3000Processor::loadTone(const juce::String& toneJsonString,
@@ -1759,17 +1759,17 @@ index 8262dde..e0da2ff 100644
 +  auto addM = [&](int id, const char* name) {
 +    juce::DynamicObject::Ptr m = new juce::DynamicObject();
 +    m->setProperty("id", id);
-+    m->setProperty("name", name);
++    m->setProperty("name", juce::String::fromUTF8(name));
 +    models.add(juce::var(m.get()));
 +  };
 +  if (isDelay) {
 +    addM(0, "Boss DD-3 (Digital Delay)");
 +    addM(1, "MXR Carbon Copy (Analog)");
 +  } else {
-+    addM(0, "EHX Holy Grail · Spring");
-+    addM(1, "EHX Holy Grail · Hall");
-+    addM(2, "EHX Holy Grail · Plate");
-+    addM(3, "EHX Holy Grail · Reverse");
++    addM(0, "EHX Holy Grail \xc2\xb7 Spring");
++    addM(1, "EHX Holy Grail \xc2\xb7 Hall");
++    addM(2, "EHX Holy Grail \xc2\xb7 Plate");
++    addM(3, "EHX Holy Grail \xc2\xb7 Reverse");
 +    addM(4, "Boss FRV-1 ('63 Spring)");
 +  }
 +  tone->setProperty("models", models);
@@ -4332,7 +4332,7 @@ index 8faeb64..b5a1b2e 100644
    std::unique_ptr<BrowsePanel> browsePanel_;
  };
 diff --git a/plugin/ui/views/block/BlockCard.cpp b/plugin/ui/views/block/BlockCard.cpp
-index e3a0261..2601a9c 100644
+index e3a0261..253ab43 100644
 --- a/plugin/ui/views/block/BlockCard.cpp
 +++ b/plugin/ui/views/block/BlockCard.cpp
 @@ -3,6 +3,8 @@
@@ -4397,24 +4397,24 @@ index e3a0261..2601a9c 100644
 +  const int m = block.params.fxModel;
 +  if (block.isDelay()) {
 +    if (m == 1) {
-+      return {"MXR CARBON COPY", "Analog BBD Delay · 20–600 ms", "Time", "Regen", "Tone",
++      return {"MXR CARBON COPY", "Analog BBD Delay \xc2\xb7 20-600 ms", "Time", "Regen", "Tone",
 +              &scales::carbonCopyMs(), true};
 +    }
-+    return {"BOSS DD-3", "Digital Delay · 12–800 ms", "Time", "F.Back", "Tone",
++    return {"BOSS DD-3", "Digital Delay \xc2\xb7 12-800 ms", "Time", "F.Back", "Tone",
 +            &scales::dd3Ms(), true};
 +  }
 +  switch (m) {
 +    case 0:
-+      return {"HOLY GRAIL · SPRING", "EHX Classic Spring Tank", "Pre-Dly", "Decay", "Tone",
++      return {"HOLY GRAIL \xc2\xb7 SPRING", "EHX Classic Spring Tank", "Pre-Dly", "Decay", "Tone",
 +              &scales::percent(), false};
 +    case 1:
-+      return {"HOLY GRAIL · HALL", "Dattorro Figure-8 Hall", "Pre-Dly", "Decay", "Damp",
++      return {"HOLY GRAIL \xc2\xb7 HALL", "Dattorro Figure-8 Hall", "Pre-Dly", "Decay", "Damp",
 +              &scales::percent(), true};
 +    case 2:
-+      return {"HOLY GRAIL · PLATE", "Dattorro Studio Plate", "Pre-Dly", "Decay", "Damp",
++      return {"HOLY GRAIL \xc2\xb7 PLATE", "Dattorro Studio Plate", "Pre-Dly", "Decay", "Damp",
 +              &scales::percent(), true};
 +    case 3:
-+      return {"HOLY GRAIL · REVERSE", "Dual Equal-Power Reverse Swell", "Swell", "Decay", "Tone",
++      return {"HOLY GRAIL \xc2\xb7 REVERSE", "Dual Equal-Power Reverse Swell", "Swell", "Decay", "Tone",
 +              &scales::percent(), false};
 +    case 4:
 +    default:
@@ -4583,13 +4583,14 @@ index e3a0261..2601a9c 100644
        viewStyle);
    eqView_->onCellClick = [this](int index) {
      eqViewMode_ = index == 0 ? BlockEqView::View::sliders : BlockEqView::View::graph;
-@@ -175,15 +318,46 @@ void BlockCard::buildBody() {
+@@ -175,15 +318,60 @@ void BlockCard::buildBody() {
    in_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "inputGain", static_cast<double>(v)); };
    out_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "outputGain", static_cast<double>(v)); };
    mix_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "mix", static_cast<double>(v)); };
 -  for (auto* knob : {&in_, &out_, &mix_}) body_.addAndMakeVisible(*knob);
 +  auto setupKnobWrap = [this](juce::Component& wrap, Knob& knob, bool startVisible) {
 +    wrap.setInterceptsMouseClicks(false, true);
++    wrap.setPaintingIsUnclipped(true);
 +    wrap.setSize(juce::roundToInt(knob.getWidth() * kKnobScale),
 +                 juce::roundToInt(knob.getHeight() * kKnobScale));
 +    knob.setTopLeftPosition(0, 0);
@@ -4599,6 +4600,19 @@ index e3a0261..2601a9c 100644
 +      body_.addAndMakeVisible(wrap);
 +    else
 +      body_.addChildComponent(wrap);
++  };
++  auto setupFxKnobWrap = [this](juce::Component& wrap, Knob& knob) {
++    // Wide horizontal padding keeps labels like "F.Back" / "Pre-Dly" unclipped inside wrap bounds.
++    constexpr int kFxWrapPadX = design::kCoarsePointer ? 34 : 26;
++    wrap.setInterceptsMouseClicks(false, true);
++    wrap.setPaintingIsUnclipped(true);
++    wrap.setSize(juce::roundToInt(knob.getWidth() * kKnobScale) + kFxWrapPadX * 2,
++                 juce::roundToInt(knob.getHeight() * kKnobScale));
++    knob.setTopLeftPosition(0, 0);
++    knob.setTransform(juce::AffineTransform::scale(kKnobScale)
++                          .translated(static_cast<float>(kFxWrapPadX), 0.0f));
++    wrap.addAndMakeVisible(knob);
++    body_.addChildComponent(wrap);
 +  };
 +  setupKnobWrap(inWrap_, in_, true);
 +  setupKnobWrap(outWrap_, out_, true);
@@ -4615,10 +4629,10 @@ index e3a0261..2601a9c 100644
 +  fxFeedback_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "fxFeedback", static_cast<double>(v)); };
 +  fxTone_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "fxTone", static_cast<double>(v)); };
 +  fxModDepth_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "fxModDepth", static_cast<double>(v)); };
-+  setupKnobWrap(fxTimeWrap_, fxTime_, false);
-+  setupKnobWrap(fxFeedbackWrap_, fxFeedback_, false);
-+  setupKnobWrap(fxToneWrap_, fxTone_, false);
-+  setupKnobWrap(fxModDepthWrap_, fxModDepth_, false);
++  setupFxKnobWrap(fxTimeWrap_, fxTime_);
++  setupFxKnobWrap(fxFeedbackWrap_, fxFeedback_);
++  setupFxKnobWrap(fxToneWrap_, fxTone_);
++  setupFxKnobWrap(fxModDepthWrap_, fxModDepth_);
  
    normalize_.onClick = [this] {
      normalizeOn_ = !normalizeOn_;
@@ -4632,7 +4646,7 @@ index e3a0261..2601a9c 100644
    body_.addChildComponent(normalizeWrap_);
  
    image_.setCornerRadius(kImageRadius);
-@@ -215,7 +389,8 @@ void BlockCard::buildBody() {
+@@ -215,7 +403,8 @@ void BlockCard::buildBody() {
  
  // Sync from native
  void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
@@ -4642,7 +4656,7 @@ index e3a0261..2601a9c 100644
    block_ = block;
    namDownstream_ = namDownstream;
  
-@@ -225,6 +400,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+@@ -225,6 +414,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
    slimFull_ = isSlimSizeFull(block_.params.slimSize);
    eqOn_ = block_.params.eq.enabled;
    eqPre_ = block_.params.eq.pre;
@@ -4651,7 +4665,7 @@ index e3a0261..2601a9c 100644
  
    if (toneChanged) {
      // Swap: orphan any in-flight fetch, drop the stale payload, refetch.
-@@ -241,8 +418,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+@@ -241,8 +432,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
      switchingModel_ = false;
      // With the info panel already open (swap from the detail view) the fetch
      // runs foreground so its loading / error UI behaves as before.
@@ -4662,7 +4676,7 @@ index e3a0261..2601a9c 100644
    }
    syncFromBlock();
  }
-@@ -260,7 +437,12 @@ void BlockCard::syncFromBlock() {
+@@ -260,7 +451,12 @@ void BlockCard::syncFromBlock() {
    // (The knob's default is fixed at construction, so the reset hook covers
    // the IR case.)
    mix_.onReset = nullptr;
@@ -4676,7 +4690,7 @@ index e3a0261..2601a9c 100644
      mix_.onReset = [this] {
        mix_.setValue(0.5f);
        services_.chain.setBlockParam(block_.blockId, "mix", 0.5);
-@@ -286,12 +468,49 @@ void BlockCard::syncFromBlock() {
+@@ -286,12 +482,50 @@ void BlockCard::syncFromBlock() {
      eqEditor_->setSampleRate(services_.chain.state().sampleRate);
    }
  
@@ -4701,7 +4715,8 @@ index e3a0261..2601a9c 100644
 +  fxModDepth_.setValue(static_cast<float>(block_.params.fxModDepth));
 +  fxModDepthWrap_.setOff(!fxModOn_);
 +  if (fxHeader_) {
-+    fxHeader_->setState(block_.tone.gear, m.title, m.subtitle, enabled_, m.hasMod, fxModOn_);
++    fxHeader_->setState(block_.tone.gear, juce::String::fromUTF8(m.title),
++                        juce::String::fromUTF8(m.subtitle), enabled_, m.hasMod, fxModOn_);
 +  }
 +}
 +
@@ -4726,7 +4741,7 @@ index e3a0261..2601a9c 100644
  void BlockCard::syncHeader() {
    // NAM size chrome: with per-block choice on, the LITE/FULL toggle; off,
    // a locked chip that only appears when the block differs from the default.
-@@ -308,10 +527,14 @@ void BlockCard::syncHeader() {
+@@ -308,10 +542,14 @@ void BlockCard::syncHeader() {
    if (signature != sizeSignature_) {
      sizeSignature_ = signature;
      size_.reset();
@@ -4742,7 +4757,7 @@ index e3a0261..2601a9c 100644
        size_->onCellClick = [this](int index) {
          slimFull_ = index == 1;
          services_.chain.setBlockSlimSize(block_.blockId, slimFull_ ? kSlimSizeFull : kSlimSizeLite);
-@@ -322,7 +545,7 @@ void BlockCard::syncHeader() {
+@@ -322,7 +560,7 @@ void BlockCard::syncHeader() {
        // the setting.
        size_ = std::make_unique<SegmentedText>(
            std::vector<SegmentedText::Cell>{{slimFull_ ? "FULL" : "LITE", help::Key::blockSizeChip}},
@@ -4751,7 +4766,7 @@ index e3a0261..2601a9c 100644
        size_->setInteractive(false);
      }
      if (size_) addAndMakeVisible(*size_);
-@@ -333,6 +556,9 @@ void BlockCard::syncHeader() {
+@@ -333,6 +571,9 @@ void BlockCard::syncHeader() {
    calibration_->setVisible(showCalibration);
    calibration_->set(block_.inputLevelDbu.has_value());
  
@@ -4761,7 +4776,7 @@ index e3a0261..2601a9c 100644
    // EQ is shaping this block's audio: powered and not flat. Optimistic power
    // so the header glow reacts to the toggle immediately.
    eq_.setArmed(eqOn_ && !block_.params.eq.isFlat());
-@@ -380,7 +606,7 @@ void BlockCard::syncModelSelect() {
+@@ -380,7 +621,7 @@ void BlockCard::syncModelSelect() {
      for (const auto& m : models_) options.push_back({juce::String(m.id), m.name});
    }
    select_.setOptions(std::move(options));
@@ -4770,7 +4785,7 @@ index e3a0261..2601a9c 100644
    select_.setTotalCount(isLocal() ? static_cast<int>(block_.tone.models.size()) : block_.tone.catalogModelCount());
    select_.setLoading(modelsLoading_);
    // Switching catalog models re-downloads through native with a Bearer
-@@ -459,14 +685,7 @@ void BlockCard::setShowInfo(bool show) {
+@@ -459,14 +700,7 @@ void BlockCard::setShowInfo(bool show) {
  }
  
  void BlockCard::setBodyView() {
@@ -4786,7 +4801,7 @@ index e3a0261..2601a9c 100644
    syncHeader();
    syncMeta();
    setSize(kWidth, preferredHeight());
-@@ -510,7 +729,11 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+@@ -510,7 +744,11 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
      centreAt(*size_, x);
      x += size_->getWidth() + kHeaderGap;
    }
@@ -4799,7 +4814,7 @@ index e3a0261..2601a9c 100644
  
    // Right cluster, laid right to left; EQ stays rightmost in its pill so
    // opening grows left only.
-@@ -543,33 +766,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+@@ -543,33 +781,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
  
  void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
    const auto content = body.reduced(kBodyPadding);
@@ -4842,7 +4857,7 @@ index e3a0261..2601a9c 100644
  
    // Centre column: artwork + meta on top, the picker spanning the bottom.
    const int centreX = x + knobW + kBodyGap;
-@@ -577,15 +800,35 @@ void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
+@@ -577,15 +815,35 @@ void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
    selectWrap_.setBounds(centreX, bottom - kSelectHeight, centreW, kSelectHeight);
    select_.setBounds(selectWrap_.getLocalBounds());
  
@@ -4887,7 +4902,7 @@ index e3a0261..2601a9c 100644
  }
  
  int BlockCard::layoutInfoBody(juce::Rectangle<int> body) {
-@@ -626,7 +869,7 @@ void BlockCard::paintOverChildren(juce::Graphics& g) {
+@@ -626,7 +884,7 @@ void BlockCard::paintOverChildren(juce::Graphics& g) {
  
  // TONE3000
  void BlockCard::fetchInfo(bool background) {
@@ -4896,7 +4911,7 @@ index e3a0261..2601a9c 100644
    if (!background) {
      infoLoading_ = true;
      infoError_.clear();
-@@ -660,7 +903,7 @@ void BlockCard::fetchInfo(bool background) {
+@@ -660,7 +918,7 @@ void BlockCard::fetchInfo(bool background) {
  }
  
  void BlockCard::fetchModels() {
@@ -4905,7 +4920,7 @@ index e3a0261..2601a9c 100644
    modelsLoading_ = true;
    syncModelSelect();
    services_.session.listToneModels(
-@@ -712,6 +955,17 @@ void BlockCard::toggleFavorite() {
+@@ -712,6 +970,17 @@ void BlockCard::toggleFavorite() {
  void BlockCard::switchModel(const juce::String& idText) {
    if (switchingModel_) return;
    const int newId = idText.getIntValue();
@@ -5019,10 +5034,10 @@ index 13ebf36..7ae7418 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/AddTile.cpp b/plugin/ui/views/gallery/AddTile.cpp
-index 32258ec..3028f15 100644
+index 32258ec..9eb334f 100644
 --- a/plugin/ui/views/gallery/AddTile.cpp
 +++ b/plugin/ui/views/gallery/AddTile.cpp
-@@ -1,13 +1,52 @@
+@@ -1,13 +1,53 @@
  #include "AddTile.h"
  
  #include "GalleryGeometry.h"
@@ -5038,10 +5053,11 @@ index 32258ec..3028f15 100644
  
 +namespace {
 +constexpr int kFxMargin = design::kCoarsePointer ? 12 : 10;
-+constexpr int kFxW = design::kCoarsePointer ? 58 : 42;
-+constexpr int kFxH = design::kCoarsePointer ? 34 : 24;
-+constexpr float kFxCorner = 6.0f;
-+constexpr float kFxFontPx = design::kCoarsePointer ? 15.0f : 11.5f;
++constexpr int kFxW = design::kCoarsePointer ? 70 : 50;
++constexpr int kFxH = design::kCoarsePointer ? 41 : 29;
++constexpr float kFxCorner = 7.0f;
++constexpr float kFxFontPx = design::kCoarsePointer ? 18.0f : 13.8f;
++constexpr MenuRow::Metrics kFxMenuMetrics{44, 14, 12, 18, 17.0f};
 +}  // namespace
 +
 +class AddTile::FxCornerButton : public Clickable {
@@ -5062,10 +5078,10 @@ index 32258ec..3028f15 100644
 +    paint::fill(g, box, kFxCorner, bg);
 +    paint::border(g, box, kFxCorner, border, 1.0f);
 +
-+    const float iconSize = design::kCoarsePointer ? 14.0f : 10.0f;
-+    auto inner = box.reduced(design::kCoarsePointer ? 8.0f : 6.0f, 0.0f);
++    const float iconSize = design::kCoarsePointer ? 16.8f : 12.0f;
++    auto inner = box.reduced(design::kCoarsePointer ? 9.0f : 7.0f, 0.0f);
 +    auto plusBox = inner.removeFromLeft(iconSize).withSizeKeepingCentre(iconSize, iconSize);
-+    Icons::draw(g, Icon::Plus, plusBox, theme::kWhite, 2.2f);
++    Icons::draw(g, Icon::Plus, plusBox, theme::kWhite, 2.4f);
 +    inner.removeFromLeft(2.0f);
 +    paint::text(g, "FX", inner.toNearestInt(), Fonts::mono(kFxFontPx, true), theme::kWhite,
 +                juce::Justification::centred);
@@ -5075,7 +5091,7 @@ index 32258ec..3028f15 100644
  AddTile::Routing AddTile::routingFor(int index, int count) {
    if (count <= 1) return Routing::none;
    if (index == 0) return Routing::right;
-@@ -16,9 +55,17 @@ AddTile::Routing AddTile::routingFor(int index, int count) {
+@@ -16,9 +56,17 @@ AddTile::Routing AddTile::routingFor(int index, int count) {
  }
  
  AddTile::AddTile(Services& services, std::string blockId, int size)
@@ -5094,7 +5110,7 @@ index 32258ec..3028f15 100644
  }
  
  void AddTile::setRouting(Routing routing) {
-@@ -33,15 +80,68 @@ void AddTile::open() {
+@@ -33,15 +81,68 @@ void AddTile::open() {
    if (onAdd) onAdd(blockId());
  }
  
@@ -5115,16 +5131,16 @@ index 32258ec..3028f15 100644
 +    juce::MessageManager::callAsync([cb, id, kind, model] { cb(id, kind, model); });
 +  };
 +  std::vector<ContextMenu::Item> items{
-+      {"Delay · Boss DD-3", Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Delay \xc2\xb7 Boss DD-3"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("delay", 0); }},
-+      {"Delay · MXR Carbon Copy", Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Delay \xc2\xb7 MXR Carbon Copy"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("delay", 1); }},
-+      {"Reverb · EHX Holy Grail Max", Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Reverb \xc2\xb7 EHX Holy Grail Max"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 0); }},
-+      {"Reverb · Boss FRV-1 ('63 Spring)", Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Reverb \xc2\xb7 Boss FRV-1 ('63 Spring)"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 4); }},
 +  };
-+  fxMenu_ = std::make_unique<ContextMenu>(std::move(items));
++  fxMenu_ = std::make_unique<ContextMenu>(std::move(items), kFxMenuMetrics);
 +  if (fxBtn_)
 +    fxMenu_->openAtPoint(*this, fxBtn_->getBounds().getBottomLeft().translated(-4, 2));
 +  else
@@ -5137,13 +5153,13 @@ index 32258ec..3028f15 100644
 +    juce::MessageManager::callAsync([cb, id, kind, model] { cb(id, kind, model); });
 +  };
    std::vector<ContextMenu::Item> items{
-+      {"Delay · Boss DD-3", Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Delay \xc2\xb7 Boss DD-3"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("delay", 0); }},
-+      {"Delay · MXR Carbon Copy", Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Delay \xc2\xb7 MXR Carbon Copy"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("delay", 1); }},
-+      {"Reverb · EHX Holy Grail Max", Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Reverb \xc2\xb7 EHX Holy Grail Max"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 0); }},
-+      {"Reverb · Boss FRV-1 ('63 Spring)", Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Reverb \xc2\xb7 Boss FRV-1 ('63 Spring)"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 4); }},
        {"Paste", Icon::ClipboardPaste, help::Key::pasteBlock,
 -       [this] { if (onPaste) onPaste(blockId()); }, /*disabled=*/!canPaste_},
@@ -5340,7 +5356,7 @@ index a2e055f..1ff14c4 100644
    std::function<void(const std::string& afterBlockId)> onSetBranch;
    std::function<void()> onClearBranch;
 diff --git a/plugin/ui/views/gallery/ToneTile.cpp b/plugin/ui/views/gallery/ToneTile.cpp
-index f7c9939..4ecc08e 100644
+index f7c9939..c38ba96 100644
 --- a/plugin/ui/views/gallery/ToneTile.cpp
 +++ b/plugin/ui/views/gallery/ToneTile.cpp
 @@ -1,6 +1,9 @@
@@ -5362,10 +5378,10 @@ index f7c9939..4ecc08e 100644
 +    return block.params.fxModel == 1 ? "MXR Carbon Copy" : "Boss DD-3";
 +  if (block.isReverb()) {
 +    switch (block.params.fxModel) {
-+      case 0: return "Holy Grail · Spring";
-+      case 1: return "Holy Grail · Hall";
-+      case 2: return "Holy Grail · Plate";
-+      case 3: return "Holy Grail · Reverse";
++      case 0: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Spring");
++      case 1: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Hall");
++      case 2: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Plate");
++      case 3: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Reverse");
 +      case 4: return "Boss FRV-1";
 +      default: return "Built-in Reverb";
 +    }
@@ -5615,10 +5631,10 @@ index 74967fc..84c542d 100644
    bool armed_ = false, open_ = false;
  };
 diff --git a/plugin/ui/widgets/ContextMenu.cpp b/plugin/ui/widgets/ContextMenu.cpp
-index f971a07..dd1a778 100644
+index f971a07..5f07f2e 100644
 --- a/plugin/ui/widgets/ContextMenu.cpp
 +++ b/plugin/ui/widgets/ContextMenu.cpp
-@@ -1,5 +1,7 @@
+@@ -1,13 +1,15 @@
  #include "ContextMenu.h"
  
 +#include <algorithm>
@@ -5626,19 +5642,60 @@ index f971a07..dd1a778 100644
  #include "core/Paint.h"
  #include "core/Theme.h"
  
+ namespace t3k::ui {
+ 
+-ContextMenu::ContextMenu(std::vector<Item> items) {
++ContextMenu::ContextMenu(std::vector<Item> items, MenuRow::Metrics metrics) : metrics_(metrics) {
+   for (auto& item : items) {
+-    auto row = std::make_unique<MenuRow>(item.label, item.icon, MenuRow::kContext);
++    auto row = std::make_unique<MenuRow>(item.label, item.icon, metrics_);
+     row->setHelpText(help::text(item.help));
+     if (item.disabled) {
+       row->setLabelColour(theme::kMuted);
 @@ -22,8 +24,11 @@ ContextMenu::ContextMenu(std::vector<Item> items) {
      addAndMakeVisible(*row);
      rows_.push_back(std::move(row));
    }
+-  const int inner = MenuRow::kContext.height * static_cast<int>(rows_.size());
+-  setSize(kWidth, kBorder * 2 + kPad * 2 + inner);
 +  int width = kWidth;
 +  for (const auto& row : rows_)
 +    width = std::max(width, row->preferredWidth() + (kBorder + kPad) * 2);
-   const int inner = MenuRow::kContext.height * static_cast<int>(rows_.size());
--  setSize(kWidth, kBorder * 2 + kPad * 2 + inner);
++  const int inner = metrics_.height * static_cast<int>(rows_.size());
 +  setSize(width, kBorder * 2 + kPad * 2 + inner);
  }
  
  ContextMenu::~ContextMenu() = default;
+@@ -40,7 +45,7 @@ void ContextMenu::paint(juce::Graphics& g) {
+ 
+ void ContextMenu::resized() {
+   auto area = contentBounds().reduced(kPad);
+-  for (auto& row : rows_) row->setBounds(area.removeFromTop(MenuRow::kContext.height));
++  for (auto& row : rows_) row->setBounds(area.removeFromTop(metrics_.height));
+ }
+ 
+ }  // namespace t3k::ui
+diff --git a/plugin/ui/widgets/ContextMenu.h b/plugin/ui/widgets/ContextMenu.h
+index 4a50a5e..cb2e5cb 100644
+--- a/plugin/ui/widgets/ContextMenu.h
++++ b/plugin/ui/widgets/ContextMenu.h
+@@ -31,7 +31,7 @@ public:
+   // Visual-px nudge past the cursor tip.
+   static constexpr int kCursorOffset = 6;
+ 
+-  explicit ContextMenu(std::vector<Item> items);
++  explicit ContextMenu(std::vector<Item> items, MenuRow::Metrics metrics = MenuRow::kContext);
+   ~ContextMenu() override;
+ 
+   // Open with the top-left just past `point` (in `context` coordinates).
+@@ -41,6 +41,7 @@ public:
+   void resized() override;
+ 
+ private:
++  MenuRow::Metrics metrics_;
+   std::vector<std::unique_ptr<MenuRow>> rows_;
+ };
+ 
 diff --git a/plugin/ui/widgets/Knob.h b/plugin/ui/widgets/Knob.h
 index 6bb4548..f1259f6 100644
 --- a/plugin/ui/widgets/Knob.h

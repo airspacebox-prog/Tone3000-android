@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.1（修復 GitHub Actions 編譯錯誤與選單生命週期＋內建 Delay / Reverb＋v4.15 USB Direct / A2 NEON 基底）：已修正 Processor.cpp processBaseRateIsland 回呼型別（float* const*）、AddTile / ToneTile paint::text 整數矩形型別、缺少的 <algorithm> / Fonts.h 標頭與 BlockCard 初始化順序，並將 AddTile 的「+ FX / Paste」回呼改為 callAsync 避免銷毀後存取。同時同步網頁下載的 build-android.yml 加入 NAM Core 0.7.0、nam-a2-engine 與 T3K_PUBLISHABLE_KEY 設定。'
+                    ? 'Patch v5.2（+FX UI 調整＋v5.1 編譯修復＋內建 Delay / Reverb＋USB Direct / A2 NEON 基底）：修正 +FX / Delay / Reverb 標籤 UTF-8 編碼（移除 Â / â 亂碼並以 ASCII - 顯示毫秒範圍）、+FX 選單名單文字放大 1.3×（13→17px，列高 34→44px）、擴大 FX 旋鈕外框寬度並啟用 unclipped 繪製（修復 F.Back / Pre-Dly 等標籤左右裁切）、並將角落 +FX 按鈕與圖示放大 1.2×（58×34→70×41 觸控 / 42×24→50×29 桌面）。保留所有 v5.1 GitHub Actions 編譯修復與 build-android.yml 同步設定。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
