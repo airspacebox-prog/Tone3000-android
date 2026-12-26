@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.0（內建 Delay / Reverb 單顆效果器＋v4.15 USB Direct / A2 NEON 加速基底）：在 Signal Chain 卡片右上角新增「+ FX」快捷鍵（長按/右鍵選單亦支援），可離線加入純自寫無依賴 C++17 的多功能 Delay（Boss DD-3 / MXR Carbon Copy）與 Reverb（EHX Holy Grail Max：Spring/Hall/Plate/Reverse 與 Boss FRV-1），並支援 per-block Bypass 與 Trails 尾音保留、Pedal Mix Law 與完整 Undo/Preset 狀態。完整保留 v4.15 的 USB Direct 優化、#329/#330 ARM NEON 加速、#335 無限制 Normalize 及 #378/#379 登入修復，已通過 git apply 正反向與 g++ -Werror 測試。'
+                    ? 'Patch v5.1（修復 GitHub Actions 編譯錯誤與選單生命週期＋內建 Delay / Reverb＋v4.15 USB Direct / A2 NEON 基底）：已修正 Processor.cpp processBaseRateIsland 回呼型別（float* const*）、AddTile / ToneTile paint::text 整數矩形型別、缺少的 <algorithm> / Fonts.h 標頭與 BlockCard 初始化順序，並將 AddTile 的「+ FX / Paste」回呼改為 callAsync 避免銷毀後存取。同時同步網頁下載的 build-android.yml 加入 NAM Core 0.7.0、nam-a2-engine 與 T3K_PUBLISHABLE_KEY 設定。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>

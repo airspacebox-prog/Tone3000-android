@@ -1490,10 +1490,18 @@ index 9cc874b..7c8d760 100644
        }
      }
 diff --git a/plugin/src/Processor.cpp b/plugin/src/Processor.cpp
-index 1f8373b..413fbe6 100644
+index 1f8373b..f4c1a36 100644
 --- a/plugin/src/Processor.cpp
 +++ b/plugin/src/Processor.cpp
-@@ -619,23 +619,70 @@ void TONE3000Processor::prepareChain(std::vector<std::unique_ptr<ChainBlock>>& b
+@@ -3,6 +3,7 @@
+ #include "NativeEditor.h"
+ #endif
+ #include "StandaloneStateAutosave.h"
++#include <algorithm>
+ #include <cmath>
+ #include <mutex>
+ #include <optional>
+@@ -619,23 +620,70 @@ void TONE3000Processor::prepareChain(std::vector<std::unique_ptr<ChainBlock>>& b
      block->outputGainSmoother.reset(chainRate, 0.05f);
      block->mixSmoother.reset(chainRate, 0.05f);
      block->namNormalizationSmoother.reset(chainRate, 0.05f);
@@ -1564,7 +1572,7 @@ index 1f8373b..413fbe6 100644
  }
  
  // See the declaration. Both lanes are scanned regardless of stereo mode:
-@@ -643,10 +690,16 @@ void TONE3000Processor::prepareBlockForChainRate(ChainBlock& block) {
+@@ -643,10 +691,16 @@ void TONE3000Processor::prepareBlockForChainRate(ChainBlock& block) {
  // stereo toggles can never truncate a host's tail rendering mid-session.
  void TONE3000Processor::refreshIrTailLength() {
    int maxSamples = 0;
@@ -1583,7 +1591,7 @@ index 1f8373b..413fbe6 100644
    irTailBaseSamples.store(maxSamples);
  }
  
-@@ -1201,17 +1254,36 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+@@ -1201,17 +1255,36 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
      // dry share of the user's mix holds and never exposes the un-processed
      // input). A disabled block keeps processing until the glide reaches
      // bypass, then is skipped exactly like before.
@@ -1622,7 +1630,7 @@ index 1f8373b..413fbe6 100644
        // Not processing: park the block's meters at the floor. The EQ view can
        // still be open, so keep its analyzer fed with the pass-through audio.
        block->inputMeterDb.store(-60.0f);
-@@ -1345,8 +1417,8 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+@@ -1345,8 +1418,8 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
            if (!std::isfinite(modelLoudnessDb) || modelLoudnessDb < -100.0f || modelLoudnessDb > 0.0f) {
              modelLoudnessDb = targetLufs;
            }
@@ -1633,7 +1641,7 @@ index 1f8373b..413fbe6 100644
          }
          block->namNormalizationSmoother.setTargetValue(blockGain);
  
-@@ -1415,6 +1487,39 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+@@ -1415,6 +1488,39 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
        } catch (const std::exception& e) {
          DBG("Error in IR processing for block " << block->id << ": " << e.what());
        }
@@ -1651,7 +1659,7 @@ index 1f8373b..413fbe6 100644
 +                       numChannels > 1 ? buffer.getWritePointer(1) : nullptr};
 +      block->fxBaseRateIsland.processBaseRateIsland(
 +          chs, numChannels, numSamples,
-+          [engine, numChannels, wantsWet](float** baseCh, int baseFrames) {
++          [engine, numChannels, wantsWet](float* const* baseCh, int baseFrames) {
 +            engine->process(baseCh[0], numChannels > 1 ? baseCh[1] : nullptr, baseFrames, wantsWet);
 +          });
 +    } else if (block->type == ChainBlockType::REVERB && block->reverbEngine != nullptr) {
@@ -1667,13 +1675,13 @@ index 1f8373b..413fbe6 100644
 +                       numChannels > 1 ? buffer.getWritePointer(1) : nullptr};
 +      block->fxBaseRateIsland.processBaseRateIsland(
 +          chs, numChannels, numSamples,
-+          [engine, numChannels, wantsWet](float** baseCh, int baseFrames) {
++          [engine, numChannels, wantsWet](float* const* baseCh, int baseFrames) {
 +            engine->process(baseCh[0], numChannels > 1 ? baseCh[1] : nullptr, baseFrames, wantsWet);
 +          });
      }
  
      // EQ in the POST position (default): shapes the wet signal after the
-@@ -1443,30 +1548,44 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
+@@ -1443,30 +1549,44 @@ void TONE3000Processor::processChainOnBuffer(std::vector<std::unique_ptr<ChainBl
          (block->type == ChainBlockType::IR && !block->irIsLong) ? -18.0f : 0.0f;
      const float cabPadGain = juce::Decibels::decibelsToGain(irOffsetDb);
      const float gainDb = (block->outputGainNormalized - 0.5f) * 48.0f;
@@ -3116,10 +3124,18 @@ index 7f96b8f..eb663e6 100644
    eqFader, eqFaderPass, eqDot, eqFreqChip, eqGainChip, eqQChip,
    // Meters
 diff --git a/plugin/ui/core/KnobScale.h b/plugin/ui/core/KnobScale.h
-index 641661c..beb87cc 100644
+index 641661c..8d47814 100644
 --- a/plugin/ui/core/KnobScale.h
 +++ b/plugin/ui/core/KnobScale.h
-@@ -212,5 +212,31 @@ inline const KnobScale& pan(bool left) {
+@@ -6,6 +6,7 @@
+ 
+ #include <juce_core/juce_core.h>
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <functional>
+ 
+@@ -212,5 +213,31 @@ inline const KnobScale& pan(bool left) {
    return left ? leftScale : rightScale;
  }
  
@@ -4316,18 +4332,19 @@ index 8faeb64..b5a1b2e 100644
    std::unique_ptr<BrowsePanel> browsePanel_;
  };
 diff --git a/plugin/ui/views/block/BlockCard.cpp b/plugin/ui/views/block/BlockCard.cpp
-index e3a0261..44330b5 100644
+index e3a0261..2601a9c 100644
 --- a/plugin/ui/views/block/BlockCard.cpp
 +++ b/plugin/ui/views/block/BlockCard.cpp
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,8 @@
  #include <algorithm>
  
  #include "core/CustomIcons.h"
++#include "core/Fonts.h"
 +#include "core/GearGlyphs.h"
  #include "core/Icons.h"
  #include "core/KnobScale.h"
  #include "core/Paint.h"
-@@ -13,7 +14,15 @@
+@@ -13,7 +15,15 @@
  namespace t3k::ui {
  
  namespace {
@@ -4344,7 +4361,7 @@ index e3a0261..44330b5 100644
  constexpr int kBodyGap = 24;
  constexpr int kImageSize = 192;
  constexpr int kImageSizeInfo = 160;
-@@ -22,8 +31,8 @@ constexpr int kRailMeterLength = 160;
+@@ -22,8 +32,8 @@ constexpr int kRailMeterLength = 160;
  constexpr int kRailGap = 12;
  constexpr int kNormalizeGap = 10;
  constexpr int kInfoBottomPad = 24;
@@ -4355,7 +4372,7 @@ index e3a0261..44330b5 100644
  constexpr float kImageBusyOpacity = 0.35f;
  const juce::Colour kNestedTrack(118, 118, 128);
  
-@@ -43,20 +52,129 @@ Knob::Options trimKnob(const char* label, const KnobScale& scale, float defaultV
+@@ -43,20 +53,129 @@ Knob::Options trimKnob(const char* label, const KnobScale& scale, float defaultV
  void pinBottom(juce::Component& child, int columnX, int columnW, int bottom) {
    child.setTopLeftPosition(columnX + (columnW - child.getWidth()) / 2, bottom - child.getHeight());
  }
@@ -4487,18 +4504,20 @@ index e3a0261..44330b5 100644
                  active_ ? theme::kWhite : theme::kGray);
    }
  
-@@ -74,6 +192,10 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
-       in_(trimKnob("In", scales::gainDb(), 0.5f, help::Key::blockIn)),
+@@ -75,7 +194,11 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
        out_(trimKnob("Out", scales::gainDb(), 0.5f, help::Key::blockOut)),
        mix_(trimKnob("Mix", scales::percent(), 1.0f, help::Key::blockMix)),
+       image_(services.images),
+-      meta_(services.images) {
++      meta_(services.images),
 +      fxTime_(trimKnob("Time", scales::percent(), 0.46f, help::Key::fxTime)),
 +      fxFeedback_(trimKnob("Decay", scales::percent(), 0.38f, help::Key::fxFeedback)),
 +      fxTone_(trimKnob("Tone", scales::percent(), 0.55f, help::Key::fxTone)),
-+      fxModDepth_(trimKnob("Mod", scales::percent(), 0.40f, help::Key::fxModDepth)),
-       image_(services.images),
-       meta_(services.images) {
++      fxModDepth_(trimKnob("Mod", scales::percent(), 0.40f, help::Key::fxModDepth)) {
    setOpaque(false);
-@@ -90,12 +212,14 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
+   buildHeader();
+   buildBody();
+@@ -90,12 +213,14 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
    slimFull_ = isSlimSizeFull(block_.params.slimSize);
    eqOn_ = block_.params.eq.enabled;
    eqPre_ = block_.params.eq.pre;
@@ -4515,7 +4534,7 @@ index e3a0261..44330b5 100644
  
    setSize(kWidth, kHeight);
  }
-@@ -107,17 +231,32 @@ BlockCard::~BlockCard() {
+@@ -107,17 +232,32 @@ BlockCard::~BlockCard() {
  
  // Construction
  void BlockCard::buildHeader() {
@@ -4548,7 +4567,7 @@ index e3a0261..44330b5 100644
    addAndMakeVisible(eqPill_);
    eqPill_.setInterceptsMouseClicks(false, true);
    eqPower_.onClick = [this] {
-@@ -138,10 +277,13 @@ void BlockCard::buildHeader() {
+@@ -138,10 +278,13 @@ void BlockCard::buildHeader() {
  
    auto viewStyle = SegmentedText::selection();
    viewStyle.track = kNestedTrack.withAlpha(0.24f);
@@ -4564,7 +4583,7 @@ index e3a0261..44330b5 100644
        viewStyle);
    eqView_->onCellClick = [this](int index) {
      eqViewMode_ = index == 0 ? BlockEqView::View::sliders : BlockEqView::View::graph;
-@@ -175,15 +317,46 @@ void BlockCard::buildBody() {
+@@ -175,15 +318,46 @@ void BlockCard::buildBody() {
    in_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "inputGain", static_cast<double>(v)); };
    out_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "outputGain", static_cast<double>(v)); };
    mix_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "mix", static_cast<double>(v)); };
@@ -4613,7 +4632,7 @@ index e3a0261..44330b5 100644
    body_.addChildComponent(normalizeWrap_);
  
    image_.setCornerRadius(kImageRadius);
-@@ -215,7 +388,8 @@ void BlockCard::buildBody() {
+@@ -215,7 +389,8 @@ void BlockCard::buildBody() {
  
  // Sync from native
  void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
@@ -4623,7 +4642,7 @@ index e3a0261..44330b5 100644
    block_ = block;
    namDownstream_ = namDownstream;
  
-@@ -225,6 +399,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+@@ -225,6 +400,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
    slimFull_ = isSlimSizeFull(block_.params.slimSize);
    eqOn_ = block_.params.eq.enabled;
    eqPre_ = block_.params.eq.pre;
@@ -4632,7 +4651,7 @@ index e3a0261..44330b5 100644
  
    if (toneChanged) {
      // Swap: orphan any in-flight fetch, drop the stale payload, refetch.
-@@ -241,8 +417,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+@@ -241,8 +418,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
      switchingModel_ = false;
      // With the info panel already open (swap from the detail view) the fetch
      // runs foreground so its loading / error UI behaves as before.
@@ -4643,7 +4662,7 @@ index e3a0261..44330b5 100644
    }
    syncFromBlock();
  }
-@@ -260,7 +436,12 @@ void BlockCard::syncFromBlock() {
+@@ -260,7 +437,12 @@ void BlockCard::syncFromBlock() {
    // (The knob's default is fixed at construction, so the reset hook covers
    // the IR case.)
    mix_.onReset = nullptr;
@@ -4657,7 +4676,7 @@ index e3a0261..44330b5 100644
      mix_.onReset = [this] {
        mix_.setValue(0.5f);
        services_.chain.setBlockParam(block_.blockId, "mix", 0.5);
-@@ -286,12 +467,49 @@ void BlockCard::syncFromBlock() {
+@@ -286,12 +468,49 @@ void BlockCard::syncFromBlock() {
      eqEditor_->setSampleRate(services_.chain.state().sampleRate);
    }
  
@@ -4707,7 +4726,7 @@ index e3a0261..44330b5 100644
  void BlockCard::syncHeader() {
    // NAM size chrome: with per-block choice on, the LITE/FULL toggle; off,
    // a locked chip that only appears when the block differs from the default.
-@@ -308,10 +526,14 @@ void BlockCard::syncHeader() {
+@@ -308,10 +527,14 @@ void BlockCard::syncHeader() {
    if (signature != sizeSignature_) {
      sizeSignature_ = signature;
      size_.reset();
@@ -4723,7 +4742,7 @@ index e3a0261..44330b5 100644
        size_->onCellClick = [this](int index) {
          slimFull_ = index == 1;
          services_.chain.setBlockSlimSize(block_.blockId, slimFull_ ? kSlimSizeFull : kSlimSizeLite);
-@@ -322,7 +544,7 @@ void BlockCard::syncHeader() {
+@@ -322,7 +545,7 @@ void BlockCard::syncHeader() {
        // the setting.
        size_ = std::make_unique<SegmentedText>(
            std::vector<SegmentedText::Cell>{{slimFull_ ? "FULL" : "LITE", help::Key::blockSizeChip}},
@@ -4732,7 +4751,7 @@ index e3a0261..44330b5 100644
        size_->setInteractive(false);
      }
      if (size_) addAndMakeVisible(*size_);
-@@ -333,6 +555,9 @@ void BlockCard::syncHeader() {
+@@ -333,6 +556,9 @@ void BlockCard::syncHeader() {
    calibration_->setVisible(showCalibration);
    calibration_->set(block_.inputLevelDbu.has_value());
  
@@ -4742,7 +4761,7 @@ index e3a0261..44330b5 100644
    // EQ is shaping this block's audio: powered and not flat. Optimistic power
    // so the header glow reacts to the toggle immediately.
    eq_.setArmed(eqOn_ && !block_.params.eq.isFlat());
-@@ -380,7 +605,7 @@ void BlockCard::syncModelSelect() {
+@@ -380,7 +606,7 @@ void BlockCard::syncModelSelect() {
      for (const auto& m : models_) options.push_back({juce::String(m.id), m.name});
    }
    select_.setOptions(std::move(options));
@@ -4751,7 +4770,7 @@ index e3a0261..44330b5 100644
    select_.setTotalCount(isLocal() ? static_cast<int>(block_.tone.models.size()) : block_.tone.catalogModelCount());
    select_.setLoading(modelsLoading_);
    // Switching catalog models re-downloads through native with a Bearer
-@@ -459,14 +684,7 @@ void BlockCard::setShowInfo(bool show) {
+@@ -459,14 +685,7 @@ void BlockCard::setShowInfo(bool show) {
  }
  
  void BlockCard::setBodyView() {
@@ -4767,7 +4786,7 @@ index e3a0261..44330b5 100644
    syncHeader();
    syncMeta();
    setSize(kWidth, preferredHeight());
-@@ -510,7 +728,11 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+@@ -510,7 +729,11 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
      centreAt(*size_, x);
      x += size_->getWidth() + kHeaderGap;
    }
@@ -4780,7 +4799,7 @@ index e3a0261..44330b5 100644
  
    // Right cluster, laid right to left; EQ stays rightmost in its pill so
    // opening grows left only.
-@@ -543,33 +765,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+@@ -543,33 +766,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
  
  void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
    const auto content = body.reduced(kBodyPadding);
@@ -4823,7 +4842,7 @@ index e3a0261..44330b5 100644
  
    // Centre column: artwork + meta on top, the picker spanning the bottom.
    const int centreX = x + knobW + kBodyGap;
-@@ -577,15 +799,35 @@ void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
+@@ -577,15 +800,35 @@ void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
    selectWrap_.setBounds(centreX, bottom - kSelectHeight, centreW, kSelectHeight);
    select_.setBounds(selectWrap_.getLocalBounds());
  
@@ -4868,7 +4887,7 @@ index e3a0261..44330b5 100644
  }
  
  int BlockCard::layoutInfoBody(juce::Rectangle<int> body) {
-@@ -626,7 +868,7 @@ void BlockCard::paintOverChildren(juce::Graphics& g) {
+@@ -626,7 +869,7 @@ void BlockCard::paintOverChildren(juce::Graphics& g) {
  
  // TONE3000
  void BlockCard::fetchInfo(bool background) {
@@ -4877,7 +4896,7 @@ index e3a0261..44330b5 100644
    if (!background) {
      infoLoading_ = true;
      infoError_.clear();
-@@ -660,7 +902,7 @@ void BlockCard::fetchInfo(bool background) {
+@@ -660,7 +903,7 @@ void BlockCard::fetchInfo(bool background) {
  }
  
  void BlockCard::fetchModels() {
@@ -4886,7 +4905,7 @@ index e3a0261..44330b5 100644
    modelsLoading_ = true;
    syncModelSelect();
    services_.session.listToneModels(
-@@ -712,6 +954,17 @@ void BlockCard::toggleFavorite() {
+@@ -712,6 +955,17 @@ void BlockCard::toggleFavorite() {
  void BlockCard::switchModel(const juce::String& idText) {
    if (switchingModel_) return;
    const int newId = idText.getIntValue();
@@ -5000,7 +5019,7 @@ index 13ebf36..7ae7418 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/AddTile.cpp b/plugin/ui/views/gallery/AddTile.cpp
-index 32258ec..7b03f0e 100644
+index 32258ec..3028f15 100644
 --- a/plugin/ui/views/gallery/AddTile.cpp
 +++ b/plugin/ui/views/gallery/AddTile.cpp
 @@ -1,13 +1,52 @@
@@ -5048,7 +5067,7 @@ index 32258ec..7b03f0e 100644
 +    auto plusBox = inner.removeFromLeft(iconSize).withSizeKeepingCentre(iconSize, iconSize);
 +    Icons::draw(g, Icon::Plus, plusBox, theme::kWhite, 2.2f);
 +    inner.removeFromLeft(2.0f);
-+    paint::text(g, "FX", inner, Fonts::mono(kFxFontPx, true), theme::kWhite,
++    paint::text(g, "FX", inner.toNearestInt(), Fonts::mono(kFxFontPx, true), theme::kWhite,
 +                juce::Justification::centred);
 +  }
 +};
@@ -5075,7 +5094,7 @@ index 32258ec..7b03f0e 100644
  }
  
  void AddTile::setRouting(Routing routing) {
-@@ -33,8 +80,45 @@ void AddTile::open() {
+@@ -33,15 +80,68 @@ void AddTile::open() {
    if (onAdd) onAdd(blockId());
  }
  
@@ -5091,15 +5110,19 @@ index 32258ec..7b03f0e 100644
 +    old->close();
 +    juce::MessageManager::callAsync([old] { delete old; });
 +  }
++  auto addBuiltin = [cb = onAddBuiltin, id = blockId()](const juce::String& kind, int model) {
++    if (!cb) return;
++    juce::MessageManager::callAsync([cb, id, kind, model] { cb(id, kind, model); });
++  };
 +  std::vector<ContextMenu::Item> items{
 +      {"Delay · Boss DD-3", Icon::Plus, help::Key::fxModel,
-+       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "delay", 0); }},
++       [addBuiltin] { addBuiltin("delay", 0); }},
 +      {"Delay · MXR Carbon Copy", Icon::Plus, help::Key::fxModel,
-+       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "delay", 1); }},
++       [addBuiltin] { addBuiltin("delay", 1); }},
 +      {"Reverb · EHX Holy Grail Max", Icon::Plus, help::Key::fxModel,
-+       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "reverb", 0); }},
++       [addBuiltin] { addBuiltin("reverb", 0); }},
 +      {"Reverb · Boss FRV-1 ('63 Spring)", Icon::Plus, help::Key::fxModel,
-+       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "reverb", 4); }},
++       [addBuiltin] { addBuiltin("reverb", 4); }},
 +  };
 +  fxMenu_ = std::make_unique<ContextMenu>(std::move(items));
 +  if (fxBtn_)
@@ -5109,19 +5132,27 @@ index 32258ec..7b03f0e 100644
 +}
 +
  std::vector<ContextMenu::Item> AddTile::menuItems() {
++  auto addBuiltin = [cb = onAddBuiltin, id = blockId()](const juce::String& kind, int model) {
++    if (!cb) return;
++    juce::MessageManager::callAsync([cb, id, kind, model] { cb(id, kind, model); });
++  };
    std::vector<ContextMenu::Item> items{
 +      {"Delay · Boss DD-3", Icon::Plus, help::Key::fxModel,
-+       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "delay", 0); }},
++       [addBuiltin] { addBuiltin("delay", 0); }},
 +      {"Delay · MXR Carbon Copy", Icon::Plus, help::Key::fxModel,
-+       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "delay", 1); }},
++       [addBuiltin] { addBuiltin("delay", 1); }},
 +      {"Reverb · EHX Holy Grail Max", Icon::Plus, help::Key::fxModel,
-+       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "reverb", 0); }},
++       [addBuiltin] { addBuiltin("reverb", 0); }},
 +      {"Reverb · Boss FRV-1 ('63 Spring)", Icon::Plus, help::Key::fxModel,
-+       [this] { if (onAddBuiltin) onAddBuiltin(blockId(), "reverb", 4); }},
++       [addBuiltin] { addBuiltin("reverb", 4); }},
        {"Paste", Icon::ClipboardPaste, help::Key::pasteBlock,
-        [this] { if (onPaste) onPaste(blockId()); }, /*disabled=*/!canPaste_},
+-       [this] { if (onPaste) onPaste(blockId()); }, /*disabled=*/!canPaste_},
++       [cb = onPaste, id = blockId()] {
++         if (cb) juce::MessageManager::callAsync([cb, id] { cb(id); });
++       },
++       /*disabled=*/!canPaste_},
    };
-@@ -42,6 +126,11 @@ std::vector<ContextMenu::Item> AddTile::menuItems() {
+   for (auto& item : localLoadItems()) items.push_back(std::move(item));
    return items;
  }
  
@@ -5309,18 +5340,20 @@ index a2e055f..1ff14c4 100644
    std::function<void(const std::string& afterBlockId)> onSetBranch;
    std::function<void()> onClearBranch;
 diff --git a/plugin/ui/views/gallery/ToneTile.cpp b/plugin/ui/views/gallery/ToneTile.cpp
-index f7c9939..e595282 100644
+index f7c9939..4ecc08e 100644
 --- a/plugin/ui/views/gallery/ToneTile.cpp
 +++ b/plugin/ui/views/gallery/ToneTile.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,9 @@
  #include "ToneTile.h"
  
++#include <algorithm>
++
  #include "GalleryGeometry.h"
 +#include "core/Fonts.h"
  #include "core/Help.h"
  #include "core/Icons.h"
  #include "core/Paint.h"
-@@ -58,12 +59,48 @@ ToneTile::~ToneTile() {
+@@ -58,12 +61,48 @@ ToneTile::~ToneTile() {
    removeMouseListener(&hover_);
  }
  
@@ -5372,7 +5405,7 @@ index f7c9939..e595282 100644
    syncState();
  }
  
-@@ -127,11 +164,11 @@ void ToneTile::resized() {
+@@ -127,11 +166,11 @@ void ToneTile::resized() {
  
    chrome_.setBounds(box.withHeight(kChromeHeight));
    const int y = kChromePad;
@@ -5389,7 +5422,7 @@ index f7c9939..e595282 100644
  
    ledSlot_.setTopLeftPosition(getWidth() - kLedInset - BlockLed::kSize,
                                getHeight() - kLedInset - BlockLed::kSize);
-@@ -146,9 +183,25 @@ void ToneTile::paint(juce::Graphics& g) {
+@@ -146,9 +185,25 @@ void ToneTile::paint(juce::Graphics& g) {
  }
  
  void ToneTile::paintOverChildren(juce::Graphics& g) {
@@ -5410,7 +5443,7 @@ index f7c9939..e595282 100644
 +                                          static_cast<float>(chipW), static_cast<float>(chipH));
 +    paint::fill(g, r, 5.0f, juce::Colours::black.withAlpha(0.68f));
 +    paint::border(g, r, 5.0f, theme::kBorder, 1.0f);
-+    paint::text(g, chip, r, font, enabled_ ? theme::kWhite : theme::kMuted,
++    paint::text(g, chip, r.toNearestInt(), font, enabled_ ? theme::kWhite : theme::kMuted,
 +                juce::Justification::centred);
 +  }
  }
@@ -5582,10 +5615,18 @@ index 74967fc..84c542d 100644
    bool armed_ = false, open_ = false;
  };
 diff --git a/plugin/ui/widgets/ContextMenu.cpp b/plugin/ui/widgets/ContextMenu.cpp
-index f971a07..757650e 100644
+index f971a07..dd1a778 100644
 --- a/plugin/ui/widgets/ContextMenu.cpp
 +++ b/plugin/ui/widgets/ContextMenu.cpp
-@@ -22,8 +22,11 @@ ContextMenu::ContextMenu(std::vector<Item> items) {
+@@ -1,5 +1,7 @@
+ #include "ContextMenu.h"
+ 
++#include <algorithm>
++
+ #include "core/Paint.h"
+ #include "core/Theme.h"
+ 
+@@ -22,8 +24,11 @@ ContextMenu::ContextMenu(std::vector<Item> items) {
      addAndMakeVisible(*row);
      rows_.push_back(std::move(row));
    }

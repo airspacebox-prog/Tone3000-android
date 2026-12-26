@@ -63,6 +63,16 @@ jobs:
           git -C t3k-src apply "$GITHUB_WORKSPACE/public/tone3000-hotone-jogg-usb-direct.patch"
           echo "Hotone Jogg USB Direct patch applied successfully."
 
+      - name: Sync NAM Core 0.7.0 & nam-a2-engine (ARM NEON SIMD)
+        run: |
+          git -C t3k-src/plugin/NeuralAmpModelerCore fetch --depth 1 origin a17870c3b0dfc0a3a49dc053d6f34d6bd2e7a018
+          git -C t3k-src/plugin/NeuralAmpModelerCore checkout -f FETCH_HEAD
+          git -C t3k-src/plugin/NeuralAmpModelerCore submodule update --init --recursive --depth 1
+          rm -rf t3k-src/plugin/nam-a2-engine
+          git clone --depth 1 https://github.com/tone-3000/nam-a2-engine.git t3k-src/plugin/nam-a2-engine
+          git -C t3k-src/plugin/nam-a2-engine fetch --depth 1 origin 69e58b70d9c1bbc76befe88be1ecf23bf3603db3
+          git -C t3k-src/plugin/nam-a2-engine checkout -f FETCH_HEAD
+
       - name: Install host dependencies for juceaide
         run: |
           sudo apt-get update
@@ -99,6 +109,28 @@ jobs:
           echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           echo "sdk.dir=$SDK_DIR" > t3k-src/android/local.properties
+
+      - name: Configure TONE3000 publishable key (Secret or official community key)
+        shell: bash
+        env:
+          SECRET_KEY: \${{ secrets.T3K_PUBLISHABLE_KEY }}
+        run: |
+          KEY="$SECRET_KEY"
+          if [ -n "$KEY" ]; then
+            echo "Using repository secret T3K_PUBLISHABLE_KEY."
+          else
+            KEY="$(curl -fsSL https://raw.githubusercontent.com/tone-3000/tone3000-plugin/main/.env.example \\
+              | sed -n 's/^T3K_PUBLISHABLE_KEY=//p' | head -n 1 | tr -d '\\r')"
+            if [ -n "$KEY" ]; then
+              echo "Using TONE3000 official community publishable key."
+            else
+              echo "::warning::Could not fetch community T3K_PUBLISHABLE_KEY; login will be disabled in this APK."
+            fi
+          fi
+          if [ -n "$KEY" ]; then
+            printf 'T3K_PUBLISHABLE_KEY=%s\\n' "$KEY" > t3k-src/.env
+            echo "T3K_PUBLISHABLE_KEY=$KEY" >> "$GITHUB_ENV"
+          fi
 
       - name: Build Debug APK (DSP compiled at -O3)
         working-directory: t3k-src/android
