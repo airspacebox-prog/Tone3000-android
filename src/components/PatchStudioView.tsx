@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.3（獨立 Dragonfly Reverb 方塊＋效果器鏈方塊名稱 2× 放大＋v5.2 +FX UI 調整＋v5.1 編譯修復 / USB Direct / A2 NEON 基底）：內嵌官方 Freeverb3 / Dragonfly DSP（Hall、Room、Plate、Early Reflections 四模式，獨立 +FX 選單項目與模式選單，Early Reflections 的 Decay 鈕切換為 8 段 Program 房間反射預設），並將 Delay / Reverb / Dragonfly 效果器鏈方塊左下角名稱文字放大 2×（觸控 13→26px、桌面 10.5→21px，自動適應立體聲小方塊）。'
+                    ? 'Patch v5.4（修復 GitHub Actions 缺檔與 Clang C++20 constexpr 錯誤＋獨立 Dragonfly Reverb＋效果器鏈方塊名稱 2× 放大＋v5.2 +FX UI）：已補齊 v5.3 遺漏的 DelayEngine.h、ReverbEngine.h 與 NamA2Engine.cpp（並修正 Holy Grail Reverse 為真正的反向播放與穩定回授阻尼），同時修正 DragonflyEngine.h erPresetIndexFromNormalized 改用純 C++20 constexpr 四捨五入以相容 Android NDK 27 Clang。已通過全新 clone 完整缺檔檢查與三引擎實測。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>

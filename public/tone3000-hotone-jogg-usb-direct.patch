@@ -356,9 +356,270 @@ index 831529d..3b8a182 100644
    // Per-block meter levels (dB, -60 floor). Written by the audio thread every
    // block, read by the UI via getMeterLevels(). Input is measured post
    // input-gain (what the model actually receives), output post mix + Out
+diff --git a/plugin/include/DelayEngine.h b/plugin/include/DelayEngine.h
+new file mode 100644
+index 0000000..bd071bd
+--- /dev/null
++++ b/plugin/include/DelayEngine.h
+@@ -0,0 +1,255 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++namespace t3k {
++
++// Self-contained, zero-dependency C++20 delay engine (wet-only output; Processor
++// handles dry/wet Mix blend and Trails bypass):
++//   0: Dd3        - Boss DD-3 Digital Delay (12..800 ms, crisp digital repeats)
++//   1: CarbonCopy - MXR Carbon Copy Analog BBD Delay (20..600 ms, 3-pole dark LPF + BBD sat + Mod)
++class DelayEngine {
++public:
++  enum class Model {
++    Dd3 = 0,
++    CarbonCopy = 1,
++  };
++
++  void prepare(double sampleRate, int maxBlockSize) {
++    (void)maxBlockSize;
++    sampleRate_ = sampleRate > 1000.0 ? sampleRate : 48000.0;
++    const int maxSamples = static_cast<int>(std::ceil(sampleRate_ * 1.1)) + 64;
++    for (int ch = 0; ch < 2; ++ch) {
++      buf_[ch].assign(static_cast<size_t>(maxSamples), 0.0f);
++    }
++    bufSize_ = maxSamples;
++    writeIdx_ = 0;
++    slewCoeff_ = 1.0f - std::exp(-1.0f / static_cast<float>(sampleRate_ * 0.035));
++    dcCoeff_ = std::exp(-2.0f * 3.14159265358979323846f * 25.0f / static_cast<float>(sampleRate_));
++    updateTargetDelaySamples();
++    currentDelaySamples_ = targetDelaySamples_;
++    reset();
++    prepared_ = true;
++  }
++
++  void setModel(Model m) noexcept {
++    if (model_ == m) return;
++    model_ = m;
++    updateTargetDelaySamples();
++  }
++
++  void setTimeNormalized(float n) noexcept {
++    timeNorm_ = std::clamp(n, 0.0f, 1.0f);
++    updateTargetDelaySamples();
++  }
++
++  void setFeedbackNormalized(float n) noexcept {
++    feedbackNorm_ = std::clamp(n, 0.0f, 1.0f);
++  }
++
++  void setToneNormalized(float n) noexcept {
++    toneNorm_ = std::clamp(n, 0.0f, 1.0f);
++  }
++
++  void setModEnabled(bool on) noexcept { modEnabled_ = on; }
++
++  void setModDepthNormalized(float n) noexcept {
++    modDepthNorm_ = std::clamp(n, 0.0f, 1.0f);
++  }
++
++  void reset() noexcept {
++    for (int ch = 0; ch < 2; ++ch) {
++      std::fill(buf_[ch].begin(), buf_[ch].end(), 0.0f);
++      lp1_[ch] = lp2_[ch] = lp3_[ch] = 0.0f;
++      outLp_[ch] = 0.0f;
++      dcX_[ch] = dcY_[ch] = 0.0f;
++    }
++    writeIdx_ = 0;
++    lfoPhase_ = 0.0f;
++    tailEnv_ = 0.0f;
++    pendingAudioSamples_ = 0;
++    silentFrames_ = 0;
++    tailActive_ = false;
++  }
++
++  bool isTailActive() const noexcept { return tailActive_; }
++
++  void process(float* chL, float* chR, int numFrames, bool inputActive) noexcept {
++    if (!prepared_ || chL == nullptr || bufSize_ <= 16 || numFrames <= 0) return;
++
++    const bool stereo = chR != nullptr;
++    const bool isBbd = (model_ == Model::CarbonCopy);
++    const float fb = isBbd ? (0.08f + feedbackNorm_ * 0.86f) : (0.05f + feedbackNorm_ * 0.87f);
++    const float lfoRateHz = isBbd ? (0.65f + modDepthNorm_ * 1.15f) : 0.85f;
++    const float lfoInc = lfoRateHz / static_cast<float>(sampleRate_);
++    const float modMaxSamples = (modEnabled_ ? 1.0f : 0.0f) *
++                                static_cast<float>(sampleRate_) *
++                                (isBbd ? (0.0028f * modDepthNorm_) : (0.0014f * modDepthNorm_));
++
++    const float bbdCutHz = 1100.0f * std::pow(4600.0f / 1100.0f, toneNorm_);
++    const float dd3CutHz = 2200.0f * std::pow(16000.0f / 2200.0f, toneNorm_);
++    const float fbAlpha = 1.0f - std::exp(-2.0f * 3.14159265358979323846f *
++                                          std::min(bbdCutHz, static_cast<float>(sampleRate_) * 0.45f) /
++                                          static_cast<float>(sampleRate_));
++    const float outAlpha = 1.0f - std::exp(-2.0f * 3.14159265358979323846f *
++                                           std::min(dd3CutHz, static_cast<float>(sampleRate_) * 0.45f) /
++                                           static_cast<float>(sampleRate_));
++
++    float inPeak = 0.0f;
++    float outPeak = 0.0f;
++
++    for (int i = 0; i < numFrames; ++i) {
++      currentDelaySamples_ += (targetDelaySamples_ - currentDelaySamples_) * slewCoeff_;
++      const float lfo = std::sin(lfoPhase_ * 6.28318530717958647692f);
++      lfoPhase_ += lfoInc;
++      if (lfoPhase_ >= 1.0f) lfoPhase_ -= 1.0f;
++
++      const float delayL = std::clamp(currentDelaySamples_ + lfo * modMaxSamples,
++                                      4.0f, static_cast<float>(bufSize_ - 8));
++      const float delayR = std::clamp(currentDelaySamples_ - lfo * modMaxSamples,
++                                      4.0f, static_cast<float>(bufSize_ - 8));
++
++      const float inL = inputActive ? chL[i] : 0.0f;
++      const float inR = inputActive ? (stereo ? chR[i] : inL) : 0.0f;
++      inPeak = std::max(inPeak, std::max(std::abs(inL), std::abs(inR)));
++
++      const float tapL = readHermite(0, delayL);
++      const float tapR = readHermite(1, delayR);
++
++      float fbL = tapL;
++      float fbR = tapR;
++      if (isBbd) {
++        // 3-pole analog BBD darkening + soft bucket-brigade saturation.
++        lp1_[0] += (fbL - lp1_[0]) * fbAlpha;
++        lp2_[0] += (lp1_[0] - lp2_[0]) * fbAlpha;
++        lp3_[0] += (lp2_[0] - lp3_[0]) * fbAlpha;
++        fbL = std::tanh(lp3_[0] * 1.15f) / 1.15f;
++
++        lp1_[1] += (fbR - lp1_[1]) * fbAlpha;
++        lp2_[1] += (lp1_[1] - lp2_[1]) * fbAlpha;
++        lp3_[1] += (lp2_[1] - lp3_[1]) * fbAlpha;
++        fbR = std::tanh(lp3_[1] * 1.15f) / 1.15f;
++      }
++
++      // DC blocker inside feedback loop to prevent offset buildup.
++      const float wL = inL + fbL * fb;
++      const float dcOutL = wL - dcX_[0] + dcCoeff_ * dcY_[0];
++      dcX_[0] = wL;
++      dcY_[0] = dcOutL;
++      const float wR = inR + fbR * fb;
++      const float dcOutR = wR - dcX_[1] + dcCoeff_ * dcY_[1];
++      dcX_[1] = wR;
++      dcY_[1] = dcOutR;
++
++      buf_[0][static_cast<size_t>(writeIdx_)] = flushDenorm(dcOutL);
++      buf_[1][static_cast<size_t>(writeIdx_)] = flushDenorm(dcOutR);
++      if (++writeIdx_ >= bufSize_) writeIdx_ = 0;
++
++      // Output tone filter (DD-3 crisp high cut; Carbon Copy already darkened in loop).
++      float wetL = tapL;
++      float wetR = tapR;
++      if (!isBbd) {
++        outLp_[0] += (wetL - outLp_[0]) * outAlpha;
++        outLp_[1] += (wetR - outLp_[1]) * outAlpha;
++        wetL = outLp_[0];
++        wetR = outLp_[1];
++      }
++
++      outPeak = std::max(outPeak, std::max(std::abs(wetL), std::abs(wetR)));
++      if (stereo) {
++        chL[i] = wetL;
++        chR[i] = wetR;
++      } else {
++        chL[i] = 0.5f * (wetL + wetR);
++      }
++    }
++
++    if (inputActive && inPeak > 1e-5f) {
++      pendingAudioSamples_ = static_cast<int>(currentDelaySamples_) + static_cast<int>(sampleRate_ * 0.25);
++      silentFrames_ = 0;
++      tailActive_ = true;
++    } else if (pendingAudioSamples_ > 0) {
++      pendingAudioSamples_ -= numFrames;
++      tailActive_ = true;
++    }
++
++    tailEnv_ = std::max(outPeak, tailEnv_ * std::pow(0.9995f, static_cast<float>(numFrames)));
++    if (pendingAudioSamples_ <= 0 && outPeak < 2.5e-4f && tailEnv_ < 2.5e-4f) {
++      silentFrames_ += numFrames;
++      if (silentFrames_ > static_cast<int>(sampleRate_ * 0.2)) {
++        tailActive_ = false;
++      }
++    } else {
++      silentFrames_ = 0;
++      tailActive_ = true;
++    }
++  }
++
++private:
++  static float flushDenorm(float v) noexcept {
++    return (std::abs(v) < 1e-24f) ? 0.0f : v;
++  }
++
++  void updateTargetDelaySamples() noexcept {
++    const float ms = (model_ == Model::CarbonCopy)
++                         ? (20.0f * std::pow(600.0f / 20.0f, timeNorm_))
++                         : (12.0f * std::pow(800.0f / 12.0f, timeNorm_));
++    const float maxSamples = static_cast<float>(std::max(16, bufSize_ - 8));
++    targetDelaySamples_ = std::clamp(ms * 0.001f * static_cast<float>(sampleRate_), 4.0f, maxSamples);
++  }
++
++  float readHermite(int ch, float delaySamples) const noexcept {
++    const auto& b = buf_[ch];
++    const float readPos = static_cast<float>(writeIdx_) - delaySamples;
++    float base = std::floor(readPos);
++    const float frac = readPos - base;
++    int i1 = static_cast<int>(base) % bufSize_;
++    if (i1 < 0) i1 += bufSize_;
++    const int i0 = (i1 - 1 + bufSize_) % bufSize_;
++    const int i2 = (i1 + 1) % bufSize_;
++    const int i3 = (i1 + 2) % bufSize_;
++
++    const float y0 = b[static_cast<size_t>(i0)];
++    const float y1 = b[static_cast<size_t>(i1)];
++    const float y2 = b[static_cast<size_t>(i2)];
++    const float y3 = b[static_cast<size_t>(i3)];
++
++    const float c0 = y1;
++    const float c1 = 0.5f * (y2 - y0);
++    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
++    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
++    return ((c3 * frac + c2) * frac + c1) * frac + c0;
++  }
++
++  double sampleRate_{48000.0};
++  bool prepared_{false};
++  Model model_{Model::Dd3};
++  float timeNorm_{0.50f};
++  float feedbackNorm_{0.36f};
++  float toneNorm_{0.72f};
++  bool modEnabled_{false};
++  float modDepthNorm_{0.30f};
++
++  std::array<std::vector<float>, 2> buf_;
++  int bufSize_{0};
++  int writeIdx_{0};
++  float targetDelaySamples_{12000.0f};
++  float currentDelaySamples_{12000.0f};
++  float slewCoeff_{0.001f};
++  float dcCoeff_{0.996f};
++  float lfoPhase_{0.0f};
++
++  std::array<float, 2> lp1_{}, lp2_{}, lp3_{};
++  std::array<float, 2> outLp_{};
++  std::array<float, 2> dcX_{}, dcY_{};
++
++  float tailEnv_{0.0f};
++  int pendingAudioSamples_{0};
++  int silentFrames_{0};
++  bool tailActive_{false};
++};
++
++}  // namespace t3k
 diff --git a/plugin/include/DragonflyEngine.h b/plugin/include/DragonflyEngine.h
 new file mode 100644
-index 0000000..c1d1d49
+index 0000000..2a3bce1
 --- /dev/null
 +++ b/plugin/include/DragonflyEngine.h
 @@ -0,0 +1,545 @@
@@ -414,7 +675,7 @@ index 0000000..c1d1d49
 +
 +  static constexpr int erPresetIndexFromNormalized(float norm) noexcept {
 +    const float clamped = std::clamp(norm, 0.0f, 1.0f);
-+    return std::clamp(static_cast<int>(std::lround(clamped * static_cast<float>(kEarlyPresetCount - 1))),
++    return std::clamp(static_cast<int>(clamped * static_cast<float>(kEarlyPresetCount - 1) + 0.5f),
 +                      0, kEarlyPresetCount - 1);
 +  }
 +
@@ -984,6 +1245,394 @@ index c2644a6..288aaaa 100644
    mutable juce::CriticalSection accessTokenMutex;
    
    // Thread pool for background model loading
+diff --git a/plugin/include/ReverbEngine.h b/plugin/include/ReverbEngine.h
+new file mode 100644
+index 0000000..e84cfe8
+--- /dev/null
++++ b/plugin/include/ReverbEngine.h
+@@ -0,0 +1,382 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++namespace t3k {
++
++// Self-contained, zero-dependency C++20 reverb engine modeling:
++//   0: HolyGrailSpring  - EHX Holy Grail Max (Spring mode: metallic spring chirp + tank)
++//   1: HolyGrailHall    - EHX Holy Grail Max (Hall mode: lush Dattorro Figure-8 space)
++//   2: HolyGrailPlate   - EHX Holy Grail Max (Plate mode: dense smooth studio plate)
++//   3: HolyGrailReverse - EHX Holy Grail Max (Reverse mode: dual-window equal-power swell)
++//   4: BossFrv1         - Boss FRV-1 '63 Fender Reverb (tube Dwell + 8-stage dispersive drip + Tone)
++class ReverbEngine {
++public:
++  enum class Model {
++    HolyGrailSpring = 0,
++    HolyGrailHall = 1,
++    HolyGrailPlate = 2,
++    HolyGrailReverse = 3,
++    BossFrv1 = 4,
++  };
++
++  static Model modelFromIndex(int idx) noexcept {
++    switch (idx) {
++      case 0: return Model::HolyGrailSpring;
++      case 1: return Model::HolyGrailHall;
++      case 2: return Model::HolyGrailPlate;
++      case 3: return Model::HolyGrailReverse;
++      case 4: return Model::BossFrv1;
++      default: return Model::HolyGrailSpring;
++    }
++  }
++
++  void prepare(double sampleRate, int maxBlockSize) {
++    (void)maxBlockSize;
++    sampleRate_ = sampleRate > 1000.0 ? sampleRate : 48000.0;
++    const double scale = sampleRate_ / 29761.0;  // Dattorro reference sample rate
++    auto sz = [scale](int refSamples) -> int {
++      return std::max(16, static_cast<int>(std::ceil(refSamples * scale)) + 64);
++    };
++
++    const int preMax = static_cast<int>(std::ceil(sampleRate_ * 0.16)) + 32;
++    preDelay_.assign(static_cast<size_t>(preMax), 0.0f);
++    preWrite_ = 0;
++
++    inAp_[0].prepare(sz(142), static_cast<int>(std::round(142 * scale)));
++    inAp_[1].prepare(sz(107), static_cast<int>(std::round(107 * scale)));
++    inAp_[2].prepare(sz(379), static_cast<int>(std::round(379 * scale)));
++    inAp_[3].prepare(sz(277), static_cast<int>(std::round(277 * scale)));
++
++    modApL_.prepare(sz(720), static_cast<int>(std::round(672 * scale)));
++    modApR_.prepare(sz(960), static_cast<int>(std::round(908 * scale)));
++    tankDelayL1_.prepare(sz(4453), static_cast<int>(std::round(4453 * scale)));
++    tankDelayR1_.prepare(sz(4217), static_cast<int>(std::round(4217 * scale)));
++    tankApL_.prepare(sz(1800), static_cast<int>(std::round(1800 * scale)));
++    tankApR_.prepare(sz(2656), static_cast<int>(std::round(2656 * scale)));
++    tankDelayL2_.prepare(sz(3720), static_cast<int>(std::round(3720 * scale)));
++    tankDelayR2_.prepare(sz(3163), static_cast<int>(std::round(3163 * scale)));
++
++    // 8-stage dispersive spring chirp allpasses (tuned prime lengths for drip).
++    static constexpr std::array<int, 8> kSpringRef = {113, 149, 193, 241, 293, 353, 419, 491};
++    for (size_t k = 0; k < springAp_.size(); ++k) {
++      const int d = std::max(8, static_cast<int>(std::round(kSpringRef[k] * sampleRate_ / 48000.0)));
++      springAp_[k].prepare(d + 16, d);
++    }
++
++    const int revMax = static_cast<int>(std::ceil(sampleRate_ * 0.9)) + 64;
++    revBuf_.assign(static_cast<size_t>(revMax), 0.0f);
++    revWrite_ = 0;
++
++    dcCoeff_ = std::exp(-2.0f * 3.14159265358979323846f * 30.0f / static_cast<float>(sampleRate_));
++    lfoInc_ = 0.72f / static_cast<float>(sampleRate_);
++    reset();
++    prepared_ = true;
++  }
++
++  void setModel(Model m) noexcept {
++    if (model_ == m) return;
++    model_ = m;
++    reset();
++  }
++
++  void setTimeNormalized(float n) noexcept { timeNorm_ = std::clamp(n, 0.0f, 1.0f); }
++  void setDecayNormalized(float n) noexcept { decayNorm_ = std::clamp(n, 0.0f, 1.0f); }
++  void setToneNormalized(float n) noexcept { toneNorm_ = std::clamp(n, 0.0f, 1.0f); }
++  void setModEnabled(bool on) noexcept { modEnabled_ = on; }
++  void setModDepthNormalized(float n) noexcept { modDepthNorm_ = std::clamp(n, 0.0f, 1.0f); }
++
++  void reset() noexcept {
++    std::fill(preDelay_.begin(), preDelay_.end(), 0.0f);
++    preWrite_ = 0;
++    for (auto& a : inAp_) a.clear();
++    modApL_.clear();
++    modApR_.clear();
++    tankDelayL1_.clear();
++    tankDelayR1_.clear();
++    tankApL_.clear();
++    tankApR_.clear();
++    tankDelayL2_.clear();
++    tankDelayR2_.clear();
++    for (auto& s : springAp_) s.clear();
++    std::fill(revBuf_.begin(), revBuf_.end(), 0.0f);
++    revWrite_ = 0;
++    revPhaseA_ = 0.0f;
++    revPhaseB_ = 0.5f;
++    revFbState_ = 0.0f;
++    tankStateL_ = tankStateR_ = 0.0f;
++    dampL_ = dampR_ = 0.0f;
++    tankDcX_ = {};
++    tankDcY_ = {};
++    outLp_ = {};
++    lfoPhase_ = 0.0f;
++    tailEnv_ = 0.0f;
++    pendingAudioSamples_ = 0;
++    silentFrames_ = 0;
++    tailActive_ = false;
++  }
++
++  bool isTailActive() const noexcept { return tailActive_; }
++
++  void process(float* chL, float* chR, int numFrames, bool inputActive) noexcept {
++    if (!prepared_ || chL == nullptr || numFrames <= 0) return;
++
++    const bool stereo = chR != nullptr;
++    const float fs = static_cast<float>(sampleRate_);
++    const float preMax = static_cast<float>(std::max(1, static_cast<int>(preDelay_.size()) - 2));
++    const int preSamples = std::clamp(static_cast<int>(timeNorm_ * fs * 0.11f), 1, static_cast<int>(preMax));
++
++    const float cutHz = 1200.0f * std::pow(14000.0f / 1200.0f, toneNorm_);
++    const float dampAlpha = 1.0f - std::exp(-2.0f * 3.14159265358979323846f *
++                                            std::min(cutHz, fs * 0.45f) / fs);
++    const float outAlpha = 1.0f - std::exp(-2.0f * 3.14159265358979323846f *
++                                           std::min(cutHz * 1.15f, fs * 0.46f) / fs);
++
++    const float modAmp = (modEnabled_ && (model_ == Model::HolyGrailHall || model_ == Model::HolyGrailPlate))
++                             ? (static_cast<float>(sampleRate_ / 29761.0) * (10.0f * modDepthNorm_))
++                             : 0.0f;
++
++    float inPeak = 0.0f;
++    float outPeak = 0.0f;
++
++    for (int i = 0; i < numFrames; ++i) {
++      const float inL = inputActive ? chL[i] : 0.0f;
++      const float inR = inputActive ? (stereo ? chR[i] : inL) : 0.0f;
++      inPeak = std::max(inPeak, std::max(std::abs(inL), std::abs(inR)));
++      const float monoIn = 0.5f * (inL + inR);
++
++      float wetL = 0.0f;
++      float wetR = 0.0f;
++
++      if (model_ == Model::HolyGrailReverse) {
++        const int revSize = static_cast<int>(revBuf_.size());
++        const float winSamples = std::clamp(0.12f + timeNorm_ * 0.28f, 0.12f, 0.40f) * fs;
++        const float phaseInc = 1.0f / std::max(128.0f, winSamples);
++        const float fbGain = 0.08f + decayNorm_ * 0.36f;
++        const float writeSample = monoIn + revFbState_ * fbGain;
++        revBuf_[static_cast<size_t>(revWrite_)] = flushDenorm(std::tanh(writeSample * 0.9f) / 0.9f);
++
++        auto readWindow = [&](float phase) -> float {
++          // Delay sweeps 0 -> 2*winSamples at +2 samples/sample so read head moves at -1x (true reverse).
++          const float delay = std::clamp(2.0f * phase * winSamples, 2.0f, static_cast<float>(revSize - 4));
++          const float gain = std::sin(phase * 3.14159265358979323846f);
++          float pos = static_cast<float>(revWrite_) - delay;
++          if (pos < 0.0f) pos += static_cast<float>(revSize);
++          const int i0 = static_cast<int>(pos) % revSize;
++          const int i1 = (i0 + 1) % revSize;
++          const float frac = pos - std::floor(pos);
++          const float s = revBuf_[static_cast<size_t>(i0)] +
++                          (revBuf_[static_cast<size_t>(i1)] - revBuf_[static_cast<size_t>(i0)]) * frac;
++          return s * gain;
++        };
++
++        const float a = readWindow(revPhaseA_);
++        const float b = readWindow(revPhaseB_);
++        revPhaseA_ += phaseInc;
++        revPhaseB_ += phaseInc;
++        if (revPhaseA_ >= 1.0f) revPhaseA_ -= 1.0f;
++        if (revPhaseB_ >= 1.0f) revPhaseB_ -= 1.0f;
++        if (++revWrite_ >= revSize) revWrite_ = 0;
++
++        dampL_ += (0.5f * (a + b) - dampL_) * dampAlpha;
++        revFbState_ = flushDenorm(dampL_);
++        wetL = a * 0.9f + b * 0.35f;
++        wetR = b * 0.9f + a * 0.35f;
++      } else {
++        // Pre-delay
++        const int pSize = static_cast<int>(preDelay_.size());
++        preDelay_[static_cast<size_t>(preWrite_)] = monoIn;
++        const int pRead = (preWrite_ - preSamples + pSize) % pSize;
++        if (++preWrite_ >= pSize) preWrite_ = 0;
++        float diffused = preDelay_[static_cast<size_t>(pRead)];
++
++        if (model_ == Model::BossFrv1) {
++          // Tube dwell saturation + 8-stage dispersive spring chirp.
++          const float drive = 1.0f + timeNorm_ * 2.4f;
++          diffused = std::tanh(diffused * drive) / std::sqrt(drive);
++          for (auto& ap : springAp_) diffused = ap.processAllpass(diffused, 0.62f);
++        } else if (model_ == Model::HolyGrailSpring) {
++          for (size_t k = 0; k < 6; ++k) diffused = springAp_[k].processAllpass(diffused, 0.56f);
++        }
++
++        // Dattorro input diffusion
++        diffused = inAp_[0].processAllpass(diffused, 0.75f);
++        diffused = inAp_[1].processAllpass(diffused, 0.75f);
++        diffused = inAp_[2].processAllpass(diffused, 0.625f);
++        diffused = inAp_[3].processAllpass(diffused, 0.625f);
++
++        const float decay = (model_ == Model::HolyGrailPlate)
++                                ? (0.35f + decayNorm_ * 0.58f)
++                                : (model_ == Model::HolyGrailHall)
++                                      ? (0.42f + decayNorm_ * 0.52f)
++                                      : (model_ == Model::BossFrv1)
++                                            ? (0.30f + decayNorm_ * 0.58f)
++                                            : (0.28f + decayNorm_ * 0.58f);
++
++        const float lfo = std::sin(lfoPhase_ * 6.28318530717958647692f);
++        lfoPhase_ += lfoInc_;
++        if (lfoPhase_ >= 1.0f) lfoPhase_ -= 1.0f;
++
++        float xL = diffused + decay * tankStateR_;
++        xL = modApL_.processAllpassMod(xL, 0.70f, lfo * modAmp);
++        tankDelayL1_.write(xL);
++        dampL_ += (tankDelayL1_.readLast() - dampL_) * dampAlpha;
++        float tL = tankApL_.processAllpass(dampL_ * decay, 0.50f);
++        tankDelayL2_.write(tL);
++        const float dcInL = tankDelayL2_.readLast();
++        const float dcL = dcInL - tankDcX_[0] + dcCoeff_ * tankDcY_[0];
++        tankDcX_[0] = dcInL;
++        tankDcY_[0] = dcL;
++        tankStateL_ = flushDenorm(dcL);
++
++        float xR = diffused + decay * tankStateL_;
++        xR = modApR_.processAllpassMod(xR, 0.70f, -lfo * modAmp);
++        tankDelayR1_.write(xR);
++        dampR_ += (tankDelayR1_.readLast() - dampR_) * dampAlpha;
++        float tR = tankApR_.processAllpass(dampR_ * decay, 0.50f);
++        tankDelayR2_.write(tR);
++        const float dcInR = tankDelayR2_.readLast();
++        const float dcR = dcInR - tankDcX_[1] + dcCoeff_ * tankDcY_[1];
++        tankDcX_[1] = dcInR;
++        tankDcY_[1] = dcR;
++        tankStateR_ = flushDenorm(dcR);
++
++        wetL = 0.6f * (tankDelayR1_.readFraction(0.27f) + tankDelayR1_.readFraction(0.68f) -
++                       tankApR_.readFraction(0.51f) + tankDelayR2_.readFraction(0.45f) -
++                       tankDelayL1_.readFraction(0.39f));
++        wetR = 0.6f * (tankDelayL1_.readFraction(0.31f) + tankDelayL1_.readFraction(0.73f) -
++                       tankApL_.readFraction(0.48f) + tankDelayL2_.readFraction(0.42f) -
++                       tankDelayR1_.readFraction(0.36f));
++      }
++
++      outLp_[0] += (wetL - outLp_[0]) * outAlpha;
++      outLp_[1] += (wetR - outLp_[1]) * outAlpha;
++      wetL = outLp_[0];
++      wetR = outLp_[1];
++
++      outPeak = std::max(outPeak, std::max(std::abs(wetL), std::abs(wetR)));
++      if (stereo) {
++        chL[i] = wetL;
++        chR[i] = wetR;
++      } else {
++        chL[i] = 0.5f * (wetL + wetR);
++      }
++    }
++
++    if (inputActive && inPeak > 1e-5f) {
++      pendingAudioSamples_ = static_cast<int>(sampleRate_ * 0.25);
++      silentFrames_ = 0;
++      tailActive_ = true;
++    } else if (pendingAudioSamples_ > 0) {
++      pendingAudioSamples_ -= numFrames;
++      tailActive_ = true;
++    }
++
++    tailEnv_ = std::max(outPeak, tailEnv_ * std::pow(0.9995f, static_cast<float>(numFrames)));
++    if (pendingAudioSamples_ <= 0 && outPeak < 2.5e-4f && tailEnv_ < 2.5e-4f) {
++      silentFrames_ += numFrames;
++      if (silentFrames_ > static_cast<int>(sampleRate_ * 0.25)) {
++        tailActive_ = false;
++      }
++    } else {
++      silentFrames_ = 0;
++      tailActive_ = true;
++    }
++  }
++
++private:
++  static float flushDenorm(float v) noexcept {
++    return (std::abs(v) < 1e-24f) ? 0.0f : v;
++  }
++
++  class DelayLine {
++  public:
++    void prepare(int maxSamples, int nominalDelay) {
++      max_ = std::max(8, maxSamples);
++      delay_ = std::clamp(nominalDelay, 1, max_ - 2);
++      buf_.assign(static_cast<size_t>(max_), 0.0f);
++      w_ = 0;
++    }
++    void clear() noexcept {
++      std::fill(buf_.begin(), buf_.end(), 0.0f);
++      w_ = 0;
++    }
++    void write(float x) noexcept {
++      buf_[static_cast<size_t>(w_)] = flushDenorm(x);
++      if (++w_ >= max_) w_ = 0;
++    }
++    float readLast() const noexcept {
++      const int r = (w_ - delay_ + max_) % max_;
++      return buf_[static_cast<size_t>(r)];
++    }
++    float readFraction(float frac) const noexcept {
++      const int d = std::clamp(static_cast<int>(static_cast<float>(delay_) * frac), 1, max_ - 2);
++      const int r = (w_ - d + max_) % max_;
++      return buf_[static_cast<size_t>(r)];
++    }
++    float processAllpass(float x, float g) noexcept {
++      const float d = readLast();
++      const float v = x - g * d;
++      write(v);
++      return d + g * v;
++    }
++    float processAllpassMod(float x, float g, float modOffset) noexcept {
++      const float dFloat = std::clamp(static_cast<float>(delay_) + modOffset,
++                                      1.0f, static_cast<float>(max_ - 3));
++      float pos = static_cast<float>(w_) - dFloat;
++      if (pos < 0.0f) pos += static_cast<float>(max_);
++      const int i0 = static_cast<int>(pos) % max_;
++      const int i1 = (i0 + 1) % max_;
++      const float f = pos - std::floor(pos);
++      const float d = buf_[static_cast<size_t>(i0)] +
++                      (buf_[static_cast<size_t>(i1)] - buf_[static_cast<size_t>(i0)]) * f;
++      const float v = x - g * d;
++      write(v);
++      return d + g * v;
++    }
++
++  private:
++    std::vector<float> buf_;
++    int max_{8};
++    int delay_{1};
++    int w_{0};
++  };
++
++  double sampleRate_{48000.0};
++  bool prepared_{false};
++  Model model_{Model::HolyGrailSpring};
++  float timeNorm_{0.45f};
++  float decayNorm_{0.48f};
++  float toneNorm_{0.58f};
++  bool modEnabled_{false};
++  float modDepthNorm_{0.32f};
++
++  std::vector<float> preDelay_;
++  int preWrite_{0};
++  std::array<DelayLine, 4> inAp_;
++  DelayLine modApL_, modApR_;
++  DelayLine tankDelayL1_, tankDelayR1_;
++  DelayLine tankApL_, tankApR_;
++  DelayLine tankDelayL2_, tankDelayR2_;
++  std::array<DelayLine, 8> springAp_;
++  std::vector<float> revBuf_;
++  int revWrite_{0};
++  float revPhaseA_{0.0f}, revPhaseB_{0.5f};
++  float revFbState_{0.0f};
++  float tankStateL_{0.0f}, tankStateR_{0.0f};
++  float dampL_{0.0f}, dampR_{0.0f};
++  std::array<float, 2> tankDcX_{}, tankDcY_{};
++  std::array<float, 2> outLp_{};
++  float dcCoeff_{0.996f};
++  float lfoInc_{0.0001f};
++  float lfoPhase_{0.0f};
++  float tailEnv_{0.0f};
++  int pendingAudioSamples_{0};
++  int silentFrames_{0};
++  bool tailActive_{false};
++};
++
++}  // namespace t3k
 diff --git a/plugin/include/RtWorkerPool.h b/plugin/include/RtWorkerPool.h
 index a7e391b..938bb1a 100644
 --- a/plugin/include/RtWorkerPool.h
@@ -1029,6 +1678,20 @@ index 635002f..01b065c 100644
  };
  
  // True when snd-usb-audio is still bound to the AudioControl interface (a
+diff --git a/plugin/src/NamA2Engine.cpp b/plugin/src/NamA2Engine.cpp
+new file mode 100644
+index 0000000..825571e
+--- /dev/null
++++ b/plugin/src/NamA2Engine.cpp
+@@ -0,0 +1,8 @@
++// Runs every A2 model on the simd engine of nam-a2-engine, by registering it
++// as NeuralAmpModelerCore's A2 implementation before main(). The NAM library
++// is linked whole, so this registration is in every binary that loads models.
++#include "a2_engine_install.h"
++
++namespace {
++const bool kInstalled = (nam_a2_engine::install(), true);
++}  // namespace
 diff --git a/plugin/src/NamEngine.cpp b/plugin/src/NamEngine.cpp
 index 9cc874b..7c8d760 100644
 --- a/plugin/src/NamEngine.cpp
