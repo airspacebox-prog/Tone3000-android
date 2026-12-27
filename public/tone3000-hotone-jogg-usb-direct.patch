@@ -23,7 +23,7 @@ index 73f425f..49f0332 100644
  
      <!-- mipmap-*/ic_launcher(_round).png are plugin/icon/icon.png (same
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
-index e9fc93a..ee683e0 100644
+index e9fc93a..3cedd27 100644
 --- a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
 @@ -5,9 +5,16 @@ import android.content.Intent;
@@ -43,7 +43,15 @@ index e9fc93a..ee683e0 100644
  
  import java.io.File;
  import java.io.IOException;
-@@ -80,6 +87,79 @@ public class MainActivity extends JuceActivity
+@@ -31,6 +38,7 @@ public class MainActivity extends JuceActivity
+         // holder/editor from the native onCreate, and the settings type scan
+         // needs a live UsbManager by then.
+         UsbDirectBridge.register (this);
++        PresetStorageBridge.register (this);
+ 
+         // Debug hook for the automated M3 measurement: create or remove the
+         // marker the native side reads when registering the device type.
+@@ -80,6 +88,87 @@ public class MainActivity extends JuceActivity
          UsbDirectBridge.ensurePermission (this);
  
          requestNotificationsOnce();
@@ -120,9 +128,408 @@ index e9fc93a..ee683e0 100644
 +                Log.w ("TONE3000", "Immersive bars unavailable", t);
 +            }
 +        });
++    }
++
++    @Override
++    protected void onActivityResult (int requestCode, int resultCode, Intent data)
++    {
++        if (PresetStorageBridge.onActivityResult (this, requestCode, resultCode, data))
++            return;
++        super.onActivityResult (requestCode, resultCode, data);
      }
  
      @Override
+diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/PresetStorageBridge.java b/android/app/src/main/java/com/TONE3000/TONE3000/PresetStorageBridge.java
+new file mode 100644
+index 0000000..573d3a3
+--- /dev/null
++++ b/android/app/src/main/java/com/TONE3000/TONE3000/PresetStorageBridge.java
+@@ -0,0 +1,385 @@
++package com.TONE3000.TONE3000;
++
++import android.app.Activity;
++import android.content.ContentResolver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.SharedPreferences;
++import android.content.UriPermission;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.Build;
++import android.provider.DocumentsContract;
++import android.util.Log;
++
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.lang.ref.WeakReference;
++import java.util.HashMap;
++import java.util.Map;
++
++/**
++ * Android Storage Access Framework (SAF) bridge for the user presets folder.
++ * Uses only framework DocumentsContract APIs (no extra Gradle dependencies)
++ * so the user can pick a shared folder (e.g. Documents/TONE3000) with
++ * persistent read/write access and sync .t3kpreset files with a PC.
++ */
++public final class PresetStorageBridge {
++    private static final String TAG = "TONE3000";
++    private static final String PREFS = "tone3000_preset_storage";
++    private static final String KEY_TREE_URI = "saf_tree_uri";
++    private static final String KEY_DISPLAY_PATH = "saf_display_path";
++    public static final int REQUEST_OPEN_TREE = 3001;
++
++    private static volatile WeakReference<Activity> activityRef;
++    private static volatile Context appContext;
++
++    private PresetStorageBridge() {}
++
++    public static void register(Activity activity) {
++        if (activity == null) return;
++        activityRef = new WeakReference<>(activity);
++        appContext = activity.getApplicationContext();
++    }
++
++    public static boolean hasFolder() {
++        Uri treeUri = persistedTreeUri();
++        return treeUri != null;
++    }
++
++    public static String getFolderUri() {
++        Uri treeUri = persistedTreeUri();
++        return treeUri != null ? treeUri.toString() : "";
++    }
++
++    public static String getDisplayPath() {
++        Context ctx = context();
++        if (ctx == null || persistedTreeUri() == null) return "";
++        SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++        String saved = prefs.getString(KEY_DISPLAY_PATH, "");
++        return saved != null ? saved : "";
++    }
++
++    /** Launch Android's native SAF folder picker on the UI thread. */
++    public static void chooseFolder() {
++        Activity activity = activityRef != null ? activityRef.get() : null;
++        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
++            Log.w(TAG, "SAF: no active activity to open presets folder picker");
++            return;
++        }
++        activity.runOnUiThread(() -> {
++            try {
++                if (activity.isFinishing() || activity.isDestroyed()) return;
++                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
++                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
++                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
++                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
++                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                    Uri current = persistedTreeUri();
++                    if (current != null) {
++                        intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, current);
++                    }
++                }
++                activity.startActivityForResult(intent, REQUEST_OPEN_TREE);
++            } catch (Throwable t) {
++                Log.w(TAG, "SAF: failed to launch folder picker", t);
++            }
++        });
++    }
++
++    /**
++     * Handle Activity result from ACTION_OPEN_DOCUMENT_TREE.
++     * Returns true if this request belonged to PresetStorageBridge.
++     */
++    public static boolean onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {
++        if (requestCode != REQUEST_OPEN_TREE) return false;
++        register(activity);
++        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
++            return true;
++        }
++        Uri treeUri = data.getData();
++        int takeFlags = data.getFlags()
++                & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
++        if (takeFlags == 0) {
++            takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
++        }
++        try {
++            ContentResolver cr = activity.getContentResolver();
++            cr.takePersistableUriPermission(treeUri, takeFlags);
++            String display = formatDisplayPath(treeUri);
++            SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++            prefs.edit()
++                    .putString(KEY_TREE_URI, treeUri.toString())
++                    .putString(KEY_DISPLAY_PATH, display)
++                    .apply();
++            Log.i(TAG, "SAF: granted presets folder " + display + " (" + treeUri + ")");
++            try {
++                nativeOnFolderSelected(treeUri.toString(), display);
++            } catch (Throwable t) {
++                Log.w(TAG, "SAF: native callback not ready yet", t);
++            }
++        } catch (Throwable t) {
++            Log.w(TAG, "SAF: failed to persist folder permission", t);
++        }
++        return true;
++    }
++
++    /**
++     * Two-way sync between the granted SAF folder and the app's local presets
++     * directory for *.t3kpreset files and order.json. Newer file wins.
++     */
++    public static synchronized boolean syncWithLocalDir(String localDirPath) {
++        Context ctx = context();
++        Uri treeUri = persistedTreeUri();
++        if (ctx == null || treeUri == null || localDirPath == null || localDirPath.isEmpty()) {
++            return false;
++        }
++        File localDir = new File(localDirPath);
++        if (!localDir.exists() && !localDir.mkdirs()) {
++            Log.w(TAG, "SAF: could not create local preset dir " + localDirPath);
++            return false;
++        }
++
++        ContentResolver cr = ctx.getContentResolver();
++        Map<String, SafDoc> remoteDocs = listRemoteDocs(cr, treeUri);
++        boolean changedLocal = false;
++
++        // 1. Pull newer or missing preset files from SAF -> local.
++        for (SafDoc doc : remoteDocs.values()) {
++            if (!isPresetOrOrderFile(doc.name)) continue;
++            File localFile = new File(localDir, doc.name);
++            boolean shouldPull = !localFile.exists()
++                    || (doc.lastModified > 0 && doc.lastModified > localFile.lastModified() + 1000L);
++            if (shouldPull) {
++                if (copyUriToFile(cr, doc.uri, localFile)) {
++                    if (doc.lastModified > 0) localFile.setLastModified(doc.lastModified);
++                    changedLocal = true;
++                }
++            }
++        }
++
++        // 2. Push newer or missing local preset files -> SAF.
++        File[] localFiles = localDir.listFiles();
++        if (localFiles != null) {
++            for (File localFile : localFiles) {
++                if (!localFile.isFile()) continue;
++                String name = localFile.getName();
++                if (!isPresetOrOrderFile(name)) continue;
++                SafDoc remote = remoteDocs.get(name);
++                boolean shouldPush = (remote == null)
++                        || (remote.lastModified > 0 && localFile.lastModified() > remote.lastModified + 1000L);
++                if (shouldPush) {
++                    byte[] bytes = readFileBytes(localFile);
++                    if (bytes != null) {
++                        writeDocument(cr, treeUri, remote != null ? remote.uri : null, name, bytes);
++                    }
++                }
++            }
++        }
++        return changedLocal;
++    }
++
++    /** Write or overwrite a single file inside the granted SAF folder. */
++    public static synchronized boolean writeFile(String fileName, byte[] data) {
++        if (fileName == null || fileName.isEmpty() || data == null) return false;
++        Context ctx = context();
++        Uri treeUri = persistedTreeUri();
++        if (ctx == null || treeUri == null) return false;
++        ContentResolver cr = ctx.getContentResolver();
++        SafDoc existing = findDocByName(cr, treeUri, fileName);
++        return writeDocument(cr, treeUri, existing != null ? existing.uri : null, fileName, data);
++    }
++
++    /** Delete a single file inside the granted SAF folder. */
++    public static synchronized boolean deleteFile(String fileName) {
++        if (fileName == null || fileName.isEmpty()) return false;
++        Context ctx = context();
++        Uri treeUri = persistedTreeUri();
++        if (ctx == null || treeUri == null) return false;
++        ContentResolver cr = ctx.getContentResolver();
++        SafDoc existing = findDocByName(cr, treeUri, fileName);
++        if (existing == null) return true;
++        try {
++            return DocumentsContract.deleteDocument(cr, existing.uri);
++        } catch (Throwable t) {
++            Log.w(TAG, "SAF: delete failed for " + fileName, t);
++            return false;
++        }
++    }
++
++    private static Context context() {
++        Activity activity = activityRef != null ? activityRef.get() : null;
++        if (activity != null) return activity.getApplicationContext();
++        return appContext;
++    }
++
++    private static Uri persistedTreeUri() {
++        Context ctx = context();
++        if (ctx == null) return null;
++        SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++        String raw = prefs.getString(KEY_TREE_URI, "");
++        if (raw == null || raw.isEmpty()) return null;
++        try {
++            Uri uri = Uri.parse(raw);
++            for (UriPermission perm : ctx.getContentResolver().getPersistedUriPermissions()) {
++                if (perm.getUri().equals(uri) && perm.isReadPermission() && perm.isWritePermission()) {
++                    return uri;
++                }
++            }
++        } catch (Throwable t) {
++            Log.w(TAG, "SAF: invalid persisted URI", t);
++        }
++        return null;
++    }
++
++    private static boolean isPresetOrOrderFile(String name) {
++        if (name == null || name.isEmpty()) return false;
++        String lower = name.toLowerCase();
++        return lower.endsWith(".t3kpreset") || lower.equals("order.json");
++    }
++
++    private static String formatDisplayPath(Uri treeUri) {
++        try {
++            String docId = DocumentsContract.getTreeDocumentId(treeUri);
++            if (docId != null && !docId.isEmpty()) {
++                int colon = docId.indexOf(':');
++                if (colon >= 0) {
++                    String volume = docId.substring(0, colon);
++                    String rel = docId.substring(colon + 1);
++                    if ("primary".equalsIgnoreCase(volume)) {
++                        return rel.isEmpty() ? "Internal storage" : rel;
++                    }
++                    return rel.isEmpty() ? volume : (volume + "/" + rel);
++                }
++                return docId;
++            }
++        } catch (Throwable ignored) {}
++        String fallback = treeUri.getLastPathSegment();
++        return fallback != null && !fallback.isEmpty() ? fallback : treeUri.toString();
++    }
++
++    private static final class SafDoc {
++        final Uri uri;
++        final String name;
++        final long lastModified;
++
++        SafDoc(Uri uri, String name, long lastModified) {
++            this.uri = uri;
++            this.name = name;
++            this.lastModified = lastModified;
++        }
++    }
++
++    private static Map<String, SafDoc> listRemoteDocs(ContentResolver cr, Uri treeUri) {
++        Map<String, SafDoc> docs = new HashMap<>();
++        Cursor cursor = null;
++        try {
++            String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);
++            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
++            String[] projection = new String[]{
++                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
++                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
++                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
++                    DocumentsContract.Document.COLUMN_MIME_TYPE
++            };
++            cursor = cr.query(childrenUri, projection, null, null, null);
++            if (cursor == null) return docs;
++            while (cursor.moveToNext()) {
++                String docId = cursor.getString(0);
++                String name = cursor.getString(1);
++                long lastMod = cursor.isNull(2) ? 0L : cursor.getLong(2);
++                String mime = cursor.getString(3);
++                if (docId == null || name == null) continue;
++                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) continue;
++                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
++                docs.put(name, new SafDoc(docUri, name, lastMod));
++            }
++        } catch (Throwable t) {
++            Log.w(TAG, "SAF: listRemoteDocs failed", t);
++        } finally {
++            if (cursor != null) {
++                try { cursor.close(); } catch (Throwable ignored) {}
++            }
++        }
++        return docs;
++    }
++
++    private static SafDoc findDocByName(ContentResolver cr, Uri treeUri, String targetName) {
++        return listRemoteDocs(cr, treeUri).get(targetName);
++    }
++
++    private static boolean writeDocument(ContentResolver cr, Uri treeUri, Uri existingUri,
++                                         String fileName, byte[] data) {
++        try {
++            Uri targetUri = existingUri;
++            if (targetUri == null) {
++                String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);
++                Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId);
++                String mime = fileName.toLowerCase().endsWith(".json")
++                        ? "application/json" : "application/octet-stream";
++                targetUri = DocumentsContract.createDocument(cr, parentUri, mime, fileName);
++            }
++            if (targetUri == null) return false;
++            try (OutputStream out = cr.openOutputStream(targetUri, "wt")) {
++                if (out == null) return false;
++                out.write(data);
++                out.flush();
++            }
++            return true;
++        } catch (Throwable t) {
++            Log.w(TAG, "SAF: writeDocument failed for " + fileName, t);
++            return false;
++        }
++    }
++
++    private static boolean copyUriToFile(ContentResolver cr, Uri srcUri, File dstFile) {
++        File tmp = new File(dstFile.getParentFile(), dstFile.getName() + ".saftmp");
++        try (InputStream in = cr.openInputStream(srcUri);
++             OutputStream out = new FileOutputStream(tmp)) {
++            if (in == null) return false;
++            byte[] buf = new byte[16384];
++            int n;
++            while ((n = in.read(buf)) >= 0) {
++                out.write(buf, 0, n);
++            }
++            out.flush();
++        } catch (Throwable t) {
++            Log.w(TAG, "SAF: copyUriToFile failed for " + dstFile.getName(), t);
++            tmp.delete();
++            return false;
++        }
++        if (dstFile.exists() && !dstFile.delete()) {
++            Log.w(TAG, "SAF: could not replace " + dstFile.getName());
++            tmp.delete();
++            return false;
++        }
++        if (!tmp.renameTo(dstFile)) {
++            tmp.delete();
++            return false;
++        }
++        return true;
++    }
++
++    private static byte[] readFileBytes(File file) {
++        try (InputStream in = new FileInputStream(file);
++             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
++            byte[] buf = new byte[16384];
++            int n;
++            while ((n = in.read(buf)) >= 0) {
++                out.write(buf, 0, n);
++            }
++            return out.toByteArray();
++        } catch (IOException e) {
++            Log.w(TAG, "SAF: readFileBytes failed for " + file.getName(), e);
++            return null;
++        }
++    }
++
++    private static native void nativeOnFolderSelected(String uri, String displayPath);
++}
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/UsbDirectBridge.java b/android/app/src/main/java/com/TONE3000/TONE3000/UsbDirectBridge.java
 index 77a293b..d03fa49 100644
 --- a/android/app/src/main/java/com/TONE3000/TONE3000/UsbDirectBridge.java
@@ -247,13 +654,6 @@ index 57e4086..7165e37 100644
 +    endif()
  endif()
 \ No newline at end of file
-diff --git a/plugin/NeuralAmpModelerCore b/plugin/NeuralAmpModelerCore
-index 1f42f88..a17870c 160000
---- a/plugin/NeuralAmpModelerCore
-+++ b/plugin/NeuralAmpModelerCore
-@@ -1 +1 @@
--Subproject commit 1f42f88535884450104b8711d7595019afa0495b
-+Subproject commit a17870c3b0dfc0a3a49dc053d6f34d6bd2e7a018
 diff --git a/plugin/include/AndroidAudioAffinity.h b/plugin/include/AndroidAudioAffinity.h
 new file mode 100644
 index 0000000..e05be4d
@@ -747,6 +1147,35 @@ index cd691c9..8f63b68 100644
    /** Takes ownership of the model instances, all built from the same model
        config, laid out voice-major: `voices` groups of `phases` instances,
        where `phases` is 1 or `oversampleFactor`. One phase runs at the full
+diff --git a/plugin/include/PresetManager.h b/plugin/include/PresetManager.h
+index a0e4cac..3cb643b 100644
+--- a/plugin/include/PresetManager.h
++++ b/plugin/include/PresetManager.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include <juce_core/juce_core.h>
+ #include <juce_data_structures/juce_data_structures.h>
++#include <functional>
+ #include <map>
+ #include <set>
+ #include <vector>
+@@ -118,6 +119,16 @@ public:
+   }
+   static constexpr int kMaxStemBytes = t3k::presetfile::kMaxStemBytes;
+ 
++  /** Android SAF shared presets folder helpers (no-op stubs on other OSes). */
++  static bool openAndroidPresetsFolder();
++  static bool hasAndroidPresetsFolder();
++  static juce::String androidPresetsFolderUri();
++  static juce::String androidPresetsFolderDisplayPath();
++  static bool syncAndroidPresetsFolder(const juce::File& localUserDir);
++  static void setAndroidPresetsFolderChangedCallback(
++      const juce::File& localUserDir,
++      std::function<void(const juce::String& uri, const juce::String& displayPath)> callback);
++
+ private:
+   // One scanned file: its public Info plus where it lives.
+   struct Entry {
 diff --git a/plugin/include/Processor.h b/plugin/include/Processor.h
 index c2644a6..288aaaa 100644
 --- a/plugin/include/Processor.h
@@ -1306,6 +1735,299 @@ index 9cc874b..7c8d760 100644
          }
        }
      }
+diff --git a/plugin/src/PresetManager.cpp b/plugin/src/PresetManager.cpp
+index 31d458d..9cbe4b6 100644
+--- a/plugin/src/PresetManager.cpp
++++ b/plugin/src/PresetManager.cpp
+@@ -11,6 +11,7 @@ namespace presetfile = t3k::presetfile;
+ #if JUCE_ANDROID
+ #include <android/asset_manager.h>
+ #include <android/asset_manager_jni.h>
++#include <mutex>
+ #endif
+ 
+ namespace {
+@@ -104,8 +105,221 @@ juce::String stripPrefix(const juce::String& id, const char* prefix) {
+   return id.fromFirstOccurrenceOf(prefix, false, false);
+ }
+ 
++#if JUCE_ANDROID
++class PresetStorageBridgeClass : public juce::JNIClassBase {
++public:
++  PresetStorageBridgeClass()
++      : JNIClassBase("com/TONE3000/TONE3000/PresetStorageBridge", 0, nullptr, 0) {}
++
++  void initialiseFields(JNIEnv* env) override {
++    if (getJclass() == nullptr) {
++      juce::Logger::writeToLog("[Presets] PresetStorageBridge Java class not found");
++      return;
++    }
++    chooseFolder = resolveStaticMethod(env, "chooseFolder", "()V");
++    hasFolder = resolveStaticMethod(env, "hasFolder", "()Z");
++    getFolderUri = resolveStaticMethod(env, "getFolderUri", "()Ljava/lang/String;");
++    getDisplayPath = resolveStaticMethod(env, "getDisplayPath", "()Ljava/lang/String;");
++    syncWithLocalDir = resolveStaticMethod(env, "syncWithLocalDir", "(Ljava/lang/String;)Z");
++    writeFile = resolveStaticMethod(env, "writeFile", "(Ljava/lang/String;[B)Z");
++    deleteFile = resolveStaticMethod(env, "deleteFile", "(Ljava/lang/String;)Z");
++  }
++
++  jmethodID chooseFolder = nullptr;
++  jmethodID hasFolder = nullptr;
++  jmethodID getFolderUri = nullptr;
++  jmethodID getDisplayPath = nullptr;
++  jmethodID syncWithLocalDir = nullptr;
++  jmethodID writeFile = nullptr;
++  jmethodID deleteFile = nullptr;
++};
++
++PresetStorageBridgeClass gPresetBridge;
++std::mutex gPresetCallbackMutex;
++juce::File gAndroidUserDir;
++std::function<void(const juce::String&, const juce::String&)> gAndroidFolderChangedCb;
++
++bool presetBridgeClearException(JNIEnv* env) {
++  if (env != nullptr && env->ExceptionCheck()) {
++    env->ExceptionDescribe();
++    env->ExceptionClear();
++    return true;
++  }
++  return false;
++}
++
++juce::String jniStringToJuce(JNIEnv* env, jstring jStr) {
++  if (env == nullptr || jStr == nullptr)
++    return {};
++  const char* utf = env->GetStringUTFChars(jStr, nullptr);
++  const juce::String out = utf != nullptr ? juce::String::fromUTF8(utf) : juce::String();
++  if (utf != nullptr)
++    env->ReleaseStringUTFChars(jStr, utf);
++  return out;
++}
++
++juce::String callPresetBridgeString(jmethodID method) {
++  if (gPresetBridge.getJclass() == nullptr || method == nullptr)
++    return {};
++  auto* env = juce::getEnv();
++  if (env == nullptr)
++    return {};
++  auto* jStr = static_cast<jstring>(env->CallStaticObjectMethod(gPresetBridge.getJclass(), method));
++  if (presetBridgeClearException(env) || jStr == nullptr)
++    return {};
++  const juce::String out = jniStringToJuce(env, jStr);
++  env->DeleteLocalRef(jStr);
++  return out;
++}
++
++void mirrorPresetWriteToSaf(const juce::File& file) {
++  if (!file.existsAsFile() || gPresetBridge.getJclass() == nullptr || gPresetBridge.writeFile == nullptr)
++    return;
++  if (!PresetManager::hasAndroidPresetsFolder())
++    return;
++  juce::MemoryBlock data;
++  if (!file.loadFileAsData(data))
++    return;
++  auto* env = juce::getEnv();
++  if (env == nullptr)
++    return;
++  jstring jName = env->NewStringUTF(file.getFileName().toRawUTF8());
++  jbyteArray arr = env->NewByteArray(static_cast<jsize>(data.getSize()));
++  if (jName == nullptr || arr == nullptr) {
++    if (jName != nullptr) env->DeleteLocalRef(jName);
++    if (arr != nullptr) env->DeleteLocalRef(arr);
++    return;
++  }
++  env->SetByteArrayRegion(arr, 0, static_cast<jsize>(data.getSize()),
++                          reinterpret_cast<const jbyte*>(data.getData()));
++  env->CallStaticBooleanMethod(gPresetBridge.getJclass(), gPresetBridge.writeFile, jName, arr);
++  presetBridgeClearException(env);
++  env->DeleteLocalRef(arr);
++  env->DeleteLocalRef(jName);
++}
++
++void mirrorPresetDeleteToSaf(const juce::String& fileName) {
++  if (fileName.isEmpty() || gPresetBridge.getJclass() == nullptr || gPresetBridge.deleteFile == nullptr)
++    return;
++  if (!PresetManager::hasAndroidPresetsFolder())
++    return;
++  auto* env = juce::getEnv();
++  if (env == nullptr)
++    return;
++  jstring jName = env->NewStringUTF(fileName.toRawUTF8());
++  if (jName == nullptr)
++    return;
++  env->CallStaticBooleanMethod(gPresetBridge.getJclass(), gPresetBridge.deleteFile, jName);
++  presetBridgeClearException(env);
++  env->DeleteLocalRef(jName);
++}
++#endif
++
+ }  // namespace
+ 
++#if JUCE_ANDROID
++extern "C" JNIEXPORT void JNICALL
++Java_com_TONE3000_TONE3000_PresetStorageBridge_nativeOnFolderSelected(JNIEnv* env, jclass,
++                                                                       jstring jUri,
++                                                                       jstring jDisplayPath) {
++  const juce::String uri = jniStringToJuce(env, jUri);
++  const juce::String display = jniStringToJuce(env, jDisplayPath);
++  juce::MessageManager::callAsync([uri, display] {
++    juce::File localDir;
++    std::function<void(const juce::String&, const juce::String&)> cb;
++    {
++      std::lock_guard<std::mutex> lock(gPresetCallbackMutex);
++      localDir = gAndroidUserDir;
++      cb = gAndroidFolderChangedCb;
++    }
++    if (localDir != juce::File())
++      PresetManager::syncAndroidPresetsFolder(localDir);
++    if (cb)
++      cb(uri, display);
++  });
++}
++#endif
++
++bool PresetManager::openAndroidPresetsFolder() {
++#if JUCE_ANDROID
++  if (gPresetBridge.getJclass() == nullptr || gPresetBridge.chooseFolder == nullptr)
++    return false;
++  auto* env = juce::getEnv();
++  if (env == nullptr)
++    return false;
++  env->CallStaticVoidMethod(gPresetBridge.getJclass(), gPresetBridge.chooseFolder);
++  return !presetBridgeClearException(env);
++#else
++  return false;
++#endif
++}
++
++bool PresetManager::hasAndroidPresetsFolder() {
++#if JUCE_ANDROID
++  if (gPresetBridge.getJclass() == nullptr || gPresetBridge.hasFolder == nullptr)
++    return false;
++  auto* env = juce::getEnv();
++  if (env == nullptr)
++    return false;
++  const jboolean ok = env->CallStaticBooleanMethod(gPresetBridge.getJclass(), gPresetBridge.hasFolder);
++  return !presetBridgeClearException(env) && ok == JNI_TRUE;
++#else
++  return false;
++#endif
++}
++
++juce::String PresetManager::androidPresetsFolderUri() {
++#if JUCE_ANDROID
++  return callPresetBridgeString(gPresetBridge.getFolderUri);
++#else
++  return {};
++#endif
++}
++
++juce::String PresetManager::androidPresetsFolderDisplayPath() {
++#if JUCE_ANDROID
++  return callPresetBridgeString(gPresetBridge.getDisplayPath);
++#else
++  return {};
++#endif
++}
++
++bool PresetManager::syncAndroidPresetsFolder(const juce::File& localUserDir) {
++#if JUCE_ANDROID
++  if (gPresetBridge.getJclass() == nullptr || gPresetBridge.syncWithLocalDir == nullptr)
++    return false;
++  if (!hasAndroidPresetsFolder())
++    return false;
++  localUserDir.createDirectory();
++  auto* env = juce::getEnv();
++  if (env == nullptr)
++    return false;
++  jstring jPath = env->NewStringUTF(localUserDir.getFullPathName().toRawUTF8());
++  if (jPath == nullptr)
++    return false;
++  const jboolean changed = env->CallStaticBooleanMethod(gPresetBridge.getJclass(),
++                                                        gPresetBridge.syncWithLocalDir,
++                                                        jPath);
++  env->DeleteLocalRef(jPath);
++  return !presetBridgeClearException(env) && changed == JNI_TRUE;
++#else
++  juce::ignoreUnused(localUserDir);
++  return false;
++#endif
++}
++
++void PresetManager::setAndroidPresetsFolderChangedCallback(
++    const juce::File& localUserDir,
++    std::function<void(const juce::String& uri, const juce::String& displayPath)> callback) {
++#if JUCE_ANDROID
++  std::lock_guard<std::mutex> lock(gPresetCallbackMutex);
++  gAndroidUserDir = localUserDir;
++  gAndroidFolderChangedCb = std::move(callback);
++#else
++  juce::ignoreUnused(localUserDir, callback);
++#endif
++}
++
+ PresetManager::PresetManager() : PresetManager(presetsRootDir(), defaultSystemFactoryDir()) {}
+ 
+ PresetManager::PresetManager(const juce::File& baseDir, const juce::File& systemFactory)
+@@ -402,7 +616,11 @@ bool PresetManager::writeOrder(const juce::StringArray& ids) const {
+   juce::Array<juce::var> list;
+   for (const auto& id : ids)
+     list.add(id);
+-  return orderFile().replaceWithText(juce::JSON::toString(juce::var(list)));
++  const bool ok = orderFile().replaceWithText(juce::JSON::toString(juce::var(list)));
++#if JUCE_ANDROID
++  if (ok) mirrorPresetWriteToSaf(orderFile());
++#endif
++  return ok;
+ }
+ 
+ // CRUD
+@@ -438,10 +656,16 @@ PresetManager::Info PresetManager::save(const juce::String& name, juce::ValueTre
+ 
+   preset.setProperty("name", name, nullptr);
+   preset.setProperty("id", rawId, nullptr);
+-  if (writeUserPreset(userDir, current, name, preset) == juce::File()) {
++  const juce::File savedFile = writeUserPreset(userDir, current, name, preset);
++  if (savedFile == juce::File()) {
+     juce::Logger::writeToLog("[Presets] Failed to write preset file for: " + name);
+     return {};
+   }
++#if JUCE_ANDROID
++  mirrorPresetWriteToSaf(savedFile);
++  if (current != juce::File() && current.getFileName() != savedFile.getFileName())
++    mirrorPresetDeleteToSaf(current.getFileName());
++#endif
+ 
+   Info info;
+   info.id = kUserPrefix + rawId;
+@@ -461,12 +685,25 @@ bool PresetManager::rename(const juce::String& id, const juce::String& newName)
+   preset.setProperty("name", trimmed, nullptr);
+   // Legacy file: the stem was its id; pin it inside before the file moves.
+   preset.setProperty("id", stripPrefix(id, kUserPrefix), nullptr);
+-  return writeUserPreset(userDir, file, trimmed, preset) != juce::File();
++  const juce::File savedFile = writeUserPreset(userDir, file, trimmed, preset);
++  if (savedFile == juce::File())
++    return false;
++#if JUCE_ANDROID
++  mirrorPresetWriteToSaf(savedFile);
++  if (file != juce::File() && file.getFileName() != savedFile.getFileName())
++    mirrorPresetDeleteToSaf(file.getFileName());
++#endif
++  return true;
+ }
+ 
+ bool PresetManager::remove(const juce::String& id) const {
+   if (!id.startsWith(kUserPrefix))
+     return false;
+   const juce::File file = fileForId(id);
+-  return file != juce::File() && file.deleteFile();
++  const juce::String removedName = file.getFileName();
++  const bool ok = file != juce::File() && file.deleteFile();
++#if JUCE_ANDROID
++  if (ok) mirrorPresetDeleteToSaf(removedName);
++#endif
++  return ok;
+ }
 diff --git a/plugin/src/Processor.cpp b/plugin/src/Processor.cpp
 index 1f8373b..f4c1a36 100644
 --- a/plugin/src/Processor.cpp
@@ -2756,10 +3478,18 @@ index fd0d1ee..bf4713e 100644
  #if !(JUCE_IOS || JUCE_ANDROID)
    if (auto* window = dynamic_cast<juce::DocumentWindow*>(getTopLevelComponent())) {
 diff --git a/plugin/ui/backend/Backend.h b/plugin/ui/backend/Backend.h
-index d12bb0f..054b0b5 100644
+index d12bb0f..6df57f1 100644
 --- a/plugin/ui/backend/Backend.h
 +++ b/plugin/ui/backend/Backend.h
-@@ -43,6 +43,8 @@ public:
+@@ -26,6 +26,7 @@ public:
+     virtual ~Listener() = default;
+     virtual void audioDeviceChanged() {}
+     virtual void midiMapChanged() {}
++    virtual void presetsFolderChanged() {}
+   };
+   void addListener(Listener* l) { listeners.add(l); }
+   void removeListener(Listener* l) { listeners.remove(l); }
+@@ -43,6 +44,8 @@ public:
    // Chain mutations
    // Returns the new block id, "" on failure.
    virtual std::string loadTone(const juce::String& toneJson, const std::string& targetInsertId) = 0;
@@ -2768,7 +3498,7 @@ index d12bb0f..054b0b5 100644
    // { blockId } or a user-facing { error }.
    virtual juce::var loadLocalTonePath(const juce::File& source, const std::string& targetInsertId) = 0;
    virtual juce::var loadLocalToneUrls(const juce::Array<juce::URL>& sources,
-@@ -130,7 +132,8 @@ public:
+@@ -130,7 +133,8 @@ public:
    // Misc
    virtual juce::String pluginVersion() = 0;
    virtual juce::String uniqueDeviceId() = 0;
@@ -2778,8 +3508,18 @@ index d12bb0f..054b0b5 100644
    virtual void setAccessToken(const juce::String& token) = 0;
    virtual void copyToClipboard(const juce::String& text) = 0;
    virtual bool copyLogs() = 0;
+@@ -140,6 +144,9 @@ public:
+   // open (iOS); the UI hides the section.
+   virtual bool canOpenPresetsFolder() = 0;
+   virtual bool openPresetsFolder() = 0;
++  virtual juce::String presetsFolderLabel() = 0;
++  virtual juce::String presetsFolderUri() = 0;
++  virtual bool syncPresetsFolder() = 0;
+   // False when the platform has no settings URI (the UI hides the button).
+   virtual bool canOpenDateTimeSettings() = 0;
+   virtual bool openDateTimeSettings() = 0;
 diff --git a/plugin/ui/backend/ProcessorBackend.cpp b/plugin/ui/backend/ProcessorBackend.cpp
-index 5ca6fb4..0ad8a06 100644
+index 5ca6fb4..6ce62b1 100644
 --- a/plugin/ui/backend/ProcessorBackend.cpp
 +++ b/plugin/ui/backend/ProcessorBackend.cpp
 @@ -1,5 +1,6 @@
@@ -2789,7 +3529,36 @@ index 5ca6fb4..0ad8a06 100644
  #include "WindowKeyEvents.h"
  
  namespace t3k::ui {
-@@ -49,6 +50,10 @@ std::string ProcessorBackend::loadTone(const juce::String& toneJson,
+@@ -18,11 +19,28 @@ ProcessorBackend::ProcessorBackend(TONE3000Processor& processor, juce::Component
+   processor_.midiMapper.onChanged = [this] {
+     listeners.call([](Listener& l) { l.midiMapChanged(); });
+   };
++#if JUCE_ANDROID
++  PresetManager::setAndroidPresetsFolderChangedCallback(
++      processor_.getUserPresetsDir(),
++      [this](const juce::String&, const juce::String&) {
++        listeners.call([](Listener& l) { l.presetsFolderChanged(); });
++      });
++  juce::Component::SafePointer<juce::Component> safeHost(&peerHost_);
++  const juce::File userDir = processor_.getUserPresetsDir();
++  juce::MessageManager::callAsync([this, safeHost, userDir] {
++    if (safeHost == nullptr) return;
++    if (PresetManager::syncAndroidPresetsFolder(userDir))
++      listeners.call([](Listener& l) { l.presetsFolderChanged(); });
++  });
++#endif
+ }
+ 
+ ProcessorBackend::~ProcessorBackend() {
+   // The mapper outlives the editor (it's the processor's): detach our hook.
+   processor_.midiMapper.onChanged = nullptr;
++#if JUCE_ANDROID
++  PresetManager::setAndroidPresetsFolderChangedCallback({}, nullptr);
++#endif
+   // Tear down the audio settings controller before the listeners it reports to.
+   audioSettings_.reset();
+   // The tuner and block spectrum analyzers are only useful while the UI is
+@@ -49,6 +67,10 @@ std::string ProcessorBackend::loadTone(const juce::String& toneJson,
                                         const std::string& targetInsertId) {
    return processor_.loadTone(toneJson, targetInsertId);
  }
@@ -2800,7 +3569,7 @@ index 5ca6fb4..0ad8a06 100644
  juce::var ProcessorBackend::loadLocalTonePath(const juce::File& source,
                                                const std::string& targetInsertId) {
    return processor_.loadLocalTonePath(source, targetInsertId);
-@@ -236,7 +241,7 @@ juce::var ProcessorBackend::pollAutoOffset() { return processor_.pollAutoOffset(
+@@ -236,7 +258,7 @@ juce::var ProcessorBackend::pollAutoOffset() { return processor_.pollAutoOffset(
  juce::String ProcessorBackend::pluginVersion() { return JucePlugin_VersionString; }
  juce::String ProcessorBackend::uniqueDeviceId() { return juce::SystemStats::getUniqueDeviceID(); }
  void ProcessorBackend::setAccessToken(const juce::String& token) {
@@ -2809,8 +3578,54 @@ index 5ca6fb4..0ad8a06 100644
  }
  void ProcessorBackend::copyToClipboard(const juce::String& text) {
    juce::SystemClipboard::copyTextToClipboard(text);
+@@ -269,6 +291,11 @@ bool ProcessorBackend::canOpenPresetsFolder() {
+ }
+ 
+ bool ProcessorBackend::openPresetsFolder() {
++#if JUCE_ANDROID
++  // Android forbids opening raw file:// folders via startAsProcess() (causes
++  // FileUriExposedException / crash). Use Storage Access Framework instead.
++  return PresetManager::openAndroidPresetsFolder();
++#else
+   const juce::File dir = processor_.getUserPresetsDir();
+   // A fresh install has no folder until the first save; make it so the
+   // user lands somewhere they can drop files into.
+@@ -276,6 +303,33 @@ bool ProcessorBackend::openPresetsFolder() {
+   // startAsProcess opens the folder itself (Finder / Explorer / xdg-open);
+   // revealToUser would select it inside its parent instead.
+   return dir.startAsProcess();
++#endif
++}
++
++juce::String ProcessorBackend::presetsFolderLabel() {
++#if JUCE_ANDROID
++  return PresetManager::androidPresetsFolderDisplayPath();
++#else
++  return {};
++#endif
++}
++
++juce::String ProcessorBackend::presetsFolderUri() {
++#if JUCE_ANDROID
++  return PresetManager::androidPresetsFolderUri();
++#else
++  return {};
++#endif
++}
++
++bool ProcessorBackend::syncPresetsFolder() {
++#if JUCE_ANDROID
++  const bool changed = PresetManager::syncAndroidPresetsFolder(processor_.getUserPresetsDir());
++  if (changed) listeners.call([](Listener& l) { l.presetsFolderChanged(); });
++  return changed;
++#else
++  return false;
++#endif
+ }
+ 
+ bool ProcessorBackend::canOpenDateTimeSettings() {
 diff --git a/plugin/ui/backend/ProcessorBackend.h b/plugin/ui/backend/ProcessorBackend.h
-index 45c3dfa..6c9cc58 100644
+index 45c3dfa..d1dfb53 100644
 --- a/plugin/ui/backend/ProcessorBackend.h
 +++ b/plugin/ui/backend/ProcessorBackend.h
 @@ -28,6 +28,8 @@ public:
@@ -2822,6 +3637,16 @@ index 45c3dfa..6c9cc58 100644
    juce::var loadLocalTonePath(const juce::File& source, const std::string& targetInsertId) override;
    juce::var loadLocalToneUrls(const juce::Array<juce::URL>& sources,
                                const std::string& targetInsertId) override;
+@@ -110,6 +112,9 @@ public:
+   juce::String revealLogs() override;
+   bool canOpenPresetsFolder() override;
+   bool openPresetsFolder() override;
++  juce::String presetsFolderLabel() override;
++  juce::String presetsFolderUri() override;
++  bool syncPresetsFolder() override;
+   bool canOpenDateTimeSettings() override;
+   bool openDateTimeSettings() override;
+   bool forwardKeyToHost(HostKey key) override;
 diff --git a/plugin/ui/core/Design.h b/plugin/ui/core/Design.h
 index 3a2736a..8f928ec 100644
 --- a/plugin/ui/core/Design.h
@@ -3188,20 +4013,23 @@ index 6d58437..922309c 100644
    // Clock, replaceable by tests.
    std::function<juce::int64()> now = [] { return juce::Time::currentTimeMillis(); };
 diff --git a/plugin/ui/services/UiPrefs.h b/plugin/ui/services/UiPrefs.h
-index fe122c6..307ecec 100644
+index fe122c6..21dbafc 100644
 --- a/plugin/ui/services/UiPrefs.h
 +++ b/plugin/ui/services/UiPrefs.h
-@@ -61,6 +61,8 @@ public:
+@@ -61,7 +61,11 @@ public:
    // Faceplate effect groups (view only; a powered effect shows regardless).
    static constexpr const char* kShowGateControl = "t3k.showGateControl";
    static constexpr const char* kShowPitchControl = "t3k.showPitchControl";
 +  // Bottom faceplate pin state (false = auto-hide floating drawer on touch).
 +  static constexpr const char* kFaceplatePinned = "t3k.faceplatePinned";
    static constexpr const char* kShowPresetPcNumbers = "t3k.showPresetPcNumbers";
++  static constexpr const char* kPresetsFolderUri = "t3k.presetsFolderUri";
++  static constexpr const char* kPresetsFolderLabel = "t3k.presetsFolderLabel";
    static constexpr const char* kTokens = "t3k_tokens";
    static constexpr const char* kCachedUser = "t3k.cachedUser";
+   static constexpr const char* kUpdateNotice = "t3k.updateNotice";
 diff --git a/plugin/ui/testbed/MockBackend.h b/plugin/ui/testbed/MockBackend.h
-index 0d824c5..1508506 100644
+index 0d824c5..221cead 100644
 --- a/plugin/ui/testbed/MockBackend.h
 +++ b/plugin/ui/testbed/MockBackend.h
 @@ -35,6 +35,7 @@ public:
@@ -3212,6 +4040,16 @@ index 0d824c5..1508506 100644
    juce::var loadLocalTonePath(const juce::File&, const std::string&) override;
    juce::var loadLocalToneUrls(const juce::Array<juce::URL>&, const std::string&) override;
    bool swapTone(const std::string&, const juce::String&) override { return true; }
+@@ -133,6 +134,9 @@ public:
+   juce::String revealLogs() override { return "/tmp/TONE3000.log"; }
+   bool canOpenPresetsFolder() override { return true; }
+   bool openPresetsFolder() override { return true; }
++  juce::String presetsFolderLabel() override { return {}; }
++  juce::String presetsFolderUri() override { return {}; }
++  bool syncPresetsFolder() override { return false; }
+   bool canOpenDateTimeSettings() override { return true; }
+   bool openDateTimeSettings() override { return true; }
+   bool forwardKeyToHost(HostKey) override { return false; }
 diff --git a/plugin/ui/views/ChainScreen.cpp b/plugin/ui/views/ChainScreen.cpp
 index 1442162..40df26d 100644
 --- a/plugin/ui/views/ChainScreen.cpp
@@ -5117,7 +5955,7 @@ index 24177d8..9f768c5 100644
  }
  
 diff --git a/plugin/ui/views/gallery/GalleryGeometry.h b/plugin/ui/views/gallery/GalleryGeometry.h
-index 8dcc86e..14ffe83 100644
+index 8dcc86e..c7e217b 100644
 --- a/plugin/ui/views/gallery/GalleryGeometry.h
 +++ b/plugin/ui/views/gallery/GalleryGeometry.h
 @@ -5,11 +5,13 @@
@@ -5129,7 +5967,7 @@ index 8dcc86e..14ffe83 100644
  namespace t3k::ui::gallery {
  
 -inline constexpr int kTileSize = 224;
-+inline constexpr int kTileSize = design::kCoarsePointer ? 290 : 224;
++inline constexpr int kTileSize = design::kCoarsePointer ? 270 : 224;
  // Stereo shows two lanes, so its tiles shrink to fit the fixed height.
 -inline constexpr int kStereoTileSize = 160;
 +inline constexpr int kStereoTileSize = design::kCoarsePointer ? 210 : 160;
@@ -5173,7 +6011,7 @@ index a2e055f..1ff14c4 100644
    std::function<void(const std::string& afterBlockId)> onSetBranch;
    std::function<void()> onClearBranch;
 diff --git a/plugin/ui/views/gallery/ToneTile.cpp b/plugin/ui/views/gallery/ToneTile.cpp
-index f7c9939..c38ba96 100644
+index f7c9939..8312a62 100644
 --- a/plugin/ui/views/gallery/ToneTile.cpp
 +++ b/plugin/ui/views/gallery/ToneTile.cpp
 @@ -1,6 +1,9 @@
@@ -5255,7 +6093,7 @@ index f7c9939..c38ba96 100644
  
    ledSlot_.setTopLeftPosition(getWidth() - kLedInset - BlockLed::kSize,
                                getHeight() - kLedInset - BlockLed::kSize);
-@@ -146,9 +185,25 @@ void ToneTile::paint(juce::Graphics& g) {
+@@ -146,9 +185,42 @@ void ToneTile::paint(juce::Graphics& g) {
  }
  
  void ToneTile::paintOverChildren(juce::Graphics& g) {
@@ -5267,17 +6105,34 @@ index f7c9939..c38ba96 100644
 +  }
 +  if (block_.isBuiltinFx()) {
 +    const auto chip = builtinChipLabel(block_);
-+    const float fontPx = design::kCoarsePointer ? 13.0f : 10.5f;
-+    const auto font = Fonts::mono(fontPx, true);
-+    const int padX = design::kCoarsePointer ? 10 : 7;
-+    const int chipH = design::kCoarsePointer ? 24 : 18;
-+    const int chipW = std::min(getWidth() - 32, juce::roundToInt(Fonts::width(font, chip)) + padX * 2);
-+    const auto r = juce::Rectangle<float>(10.0f, static_cast<float>(getHeight() - 10 - chipH),
-+                                          static_cast<float>(chipW), static_cast<float>(chipH));
-+    paint::fill(g, r, 5.0f, juce::Colours::black.withAlpha(0.68f));
-+    paint::border(g, r, 5.0f, theme::kBorder, 1.0f);
-+    paint::text(g, chip, r.toNearestInt(), font, enabled_ ? theme::kWhite : theme::kMuted,
-+                juce::Justification::centred);
++    constexpr float kChipMarginX = 10.0f;
++    constexpr float kChipMarginBottom = 10.0f;
++    const float maxChipW = std::max(
++        48.0f, static_cast<float>(getWidth()) - kChipMarginX - (kLedInset + BlockLed::kSize + 8));
++    const float baseFontPx = design::kCoarsePointer ? 26.0f : 21.0f;
++    const int basePadX = design::kCoarsePointer ? 12 : 9;
++    float fontPx = baseFontPx;
++    auto font = Fonts::mono(fontPx, true);
++    float neededW = Fonts::width(font, chip) + static_cast<float>(basePadX * 2);
++    if (neededW > maxChipW) {
++      // Auto-shrink on smaller stereo tiles so the 2x label never clips or overlaps the LED.
++      const float availTextW = std::max(24.0f, maxChipW - static_cast<float>(basePadX * 2));
++      const float rawTextW = std::max(1.0f, Fonts::width(font, chip));
++      const float minFontPx = design::kCoarsePointer ? 13.0f : 10.5f;
++      fontPx = std::max(minFontPx, baseFontPx * (availTextW / rawTextW));
++      font = Fonts::mono(fontPx, true);
++      neededW = std::min(maxChipW, Fonts::width(font, chip) + static_cast<float>(basePadX * 2));
++    }
++    const int chipH = std::max(design::kCoarsePointer ? 24 : 18,
++                               juce::roundToInt(fontPx * 1.45f) + (design::kCoarsePointer ? 8 : 6));
++    const float chipW = std::min(maxChipW, neededW);
++    const auto r = juce::Rectangle<float>(
++        kChipMarginX, static_cast<float>(getHeight()) - kChipMarginBottom - static_cast<float>(chipH),
++        chipW, static_cast<float>(chipH));
++    paint::fill(g, r, 7.0f, juce::Colours::black.withAlpha(0.72f));
++    paint::border(g, r, 7.0f, theme::kBorder, 1.0f);
++    paint::text(g, chip, r.toNearestInt().reduced(4, 0), font,
++                enabled_ ? theme::kWhite : theme::kMuted, juce::Justification::centred);
 +  }
  }
  
@@ -5309,6 +6164,108 @@ index 2eec71f..2092b1d 100644
    static constexpr int kLedInset = 8;
    static constexpr int kGlyphSize = 64;
  
+diff --git a/plugin/ui/views/settings/PluginSettingsPage.cpp b/plugin/ui/views/settings/PluginSettingsPage.cpp
+index 428a10d..53b5d11 100644
+--- a/plugin/ui/views/settings/PluginSettingsPage.cpp
++++ b/plugin/ui/views/settings/PluginSettingsPage.cpp
+@@ -135,6 +135,7 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
+                "Your saved presets are files in a folder you can back up, share, or copy to another computer."),
+       openPresets_("Open presets folder", FormButton::text(form::kBodyPx, false, theme::kLinkBlue)),
+       openPresetsBox_(openPresets_, static_cast<float>(openPresets_.preferredHeight())),
++      presetsFolderPath_(juce::String(), form::kSmallPx, theme::kSubtle),
+       diagnostics_("Diagnostics", "Copy recent diagnostic logs to the clipboard and paste them into a bug report."),
+       copyLogs_("Copy Logs", FormButton::cta()),
+       revealLogs_("Reveal log file on disk", FormButton::text(form::kBodyPx, false, theme::kLinkBlue)),
+@@ -205,7 +206,10 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
+   // no file browser to open (iOS).
+   if (services_.backend.canOpenPresetsFolder()) {
+     presets_.setInlineLabel();
++    presets_.content().setGap(form::kControlGap);
+     presets_.content().add(openPresetsBox_);
++    presets_.content().add(presetsFolderPath_);
++    presetsFolderPath_.setVisible(false);
+     openPresets_.onClick = [this] { services_.backend.openPresetsFolder(); };
+     add(presets_);
+   }
+@@ -238,13 +242,16 @@ PluginSettingsPage::PluginSettingsPage(Services& services)
+   services_.prefs.addListener(this);
+   services_.chain.addListener(this);
+   services_.updates.addListener(this);
++  services_.backend.addListener(this);
+   syncPrefs();
+   syncParams();
++  syncPresetsFolderUi();
+   syncFooter();
+   chainChanged(services_.chain.state());
+ }
+ 
+ PluginSettingsPage::~PluginSettingsPage() {
++  services_.backend.removeListener(this);
+   services_.updates.removeListener(this);
+   services_.chain.removeListener(this);
+   services_.prefs.removeListener(this);
+@@ -314,6 +321,30 @@ void PluginSettingsPage::syncFooter() {
+   setTrailing(footer ? 0 : form::kSectionGap);
+ }
+ 
++void PluginSettingsPage::presetsFolderChanged() {
++  const auto uri = services_.backend.presetsFolderUri();
++  const auto label = services_.backend.presetsFolderLabel();
++  if (uri.isNotEmpty()) services_.prefs.set(UiPrefs::kPresetsFolderUri, uri);
++  if (label.isNotEmpty()) services_.prefs.set(UiPrefs::kPresetsFolderLabel, label);
++  syncPresetsFolderUi();
++  services_.presets.refresh();
++}
++
++void PluginSettingsPage::syncPresetsFolderUi() {
++#if JUCE_ANDROID
++  const auto label = services_.backend.presetsFolderLabel();
++  const bool chosen = label.isNotEmpty();
++  openPresets_.setLabel(chosen ? "Change presets folder" : "Choose presets folder");
++  openPresets_.setSize(openPresets_.preferredWidth(), openPresets_.preferredHeight());
++  presetsFolderPath_.setText(
++      chosen ? ("Folder: " + label)
++             : "Using internal app storage. Tap above to choose a shared folder for PC backup & sync.");
++  presets_.content().setShown(presetsFolderPath_, true);
++#else
++  presets_.content().setShown(presetsFolderPath_, false);
++#endif
++}
++
+ void PluginSettingsPage::showLogStatus(const juce::String& status) {
+   logStatus_.setText(status);
+   diagnostics_.content().setShown(logStatus_, true);
+diff --git a/plugin/ui/views/settings/PluginSettingsPage.h b/plugin/ui/views/settings/PluginSettingsPage.h
+index 3da2857..13ca213 100644
+--- a/plugin/ui/views/settings/PluginSettingsPage.h
++++ b/plugin/ui/views/settings/PluginSettingsPage.h
+@@ -20,7 +20,8 @@ namespace t3k::ui {
+ class PluginSettingsPage : public FormStack,
+                            private UiPrefs::Listener,
+                            private ChainStore::Listener,
+-                           private UpdateCheck::Listener {
++                           private UpdateCheck::Listener,
++                           private Backend::Listener {
+ public:
+   static constexpr int kLogStatusMs = 3000;
+   // Input calibration range, dBu (the parameter is normalised 0..1).
+@@ -35,6 +36,8 @@ private:
+   void prefChanged(const juce::String& key) override;
+   void chainChanged(const ChainState& state) override;
+   void updateNoticeChanged() override { syncFooter(); }
++  void presetsFolderChanged() override;
++  void syncPresetsFolderUi();
+   void syncPrefs();
+   void syncParams();
+   void syncFooter();
+@@ -73,6 +76,7 @@ private:
+   FieldRow presets_;
+   FormButton openPresets_;
+   FormBox openPresetsBox_;
++  Paragraph presetsFolderPath_;
+ 
+   FieldRow diagnostics_;
+   FormButton copyLogs_, revealLogs_;
 diff --git a/plugin/ui/views/settings/SettingsScreen.cpp b/plugin/ui/views/settings/SettingsScreen.cpp
 index d80ceff..8762154 100644
 --- a/plugin/ui/views/settings/SettingsScreen.cpp

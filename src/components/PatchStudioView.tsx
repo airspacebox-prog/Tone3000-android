@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.2（已補齊遺漏的 AndroidAudioAffinity.h，乾淨基準版，不含 Dragonfly Reverb）：完整包含 AndroidAudioAffinity.h / DelayEngine.h / ReverbEngine.h / NamA2Engine.cpp 與四項 UI 修復（UTF-8 中點亂碼、+FX 選單文字 ×1.3、旋鈕文字防裁切、+FX 圖示 ×1.2）。已通過全新 clone 全域 CMake 與所有本地 #include 零缺檔驗證。'
+                    ? 'Patch v5.2（優化版）：已實作 Android SAF 預設資料夾永久授權與雙向同步（取代會閃退的 Open Presets Folder，保留原存檔格式）、效果器鏈單聲道方塊改為 270 × 270 px、內建 Delay/Reverb 方塊標籤文字放大 ×2（觸控 26px / 桌面 21px，含外框加高與立體聲小方塊自動縮放防裁切）。完整包含 AndroidAudioAffinity.h / DelayEngine.h / ReverbEngine.h / NamA2Engine.cpp / PresetStorageBridge.java，已通過全新 clone 零缺檔驗證。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
