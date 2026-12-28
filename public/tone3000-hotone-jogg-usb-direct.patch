@@ -1235,10 +1235,10 @@ index c2644a6..288aaaa 100644
    // Thread pool for background model loading
 diff --git a/plugin/include/ReverbEngine.h b/plugin/include/ReverbEngine.h
 new file mode 100644
-index 0000000..e84cfe8
+index 0000000..906a7c8
 --- /dev/null
 +++ b/plugin/include/ReverbEngine.h
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,454 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -1254,6 +1254,7 @@ index 0000000..e84cfe8
 +//   2: HolyGrailPlate   - EHX Holy Grail Max (Plate mode: dense smooth studio plate)
 +//   3: HolyGrailReverse - EHX Holy Grail Max (Reverse mode: dual-window equal-power swell)
 +//   4: BossFrv1         - Boss FRV-1 '63 Fender Reverb (tube Dwell + 8-stage dispersive drip + Tone)
++//   5: EhxShimmer       - Classic +12 semitone (octave-up) Shimmer in Dattorro Figure-8 Hall
 +class ReverbEngine {
 +public:
 +  enum class Model {
@@ -1262,6 +1263,7 @@ index 0000000..e84cfe8
 +    HolyGrailPlate = 2,
 +    HolyGrailReverse = 3,
 +    BossFrv1 = 4,
++    EhxShimmer = 5,
 +  };
 +
 +  static Model modelFromIndex(int idx) noexcept {
@@ -1271,6 +1273,7 @@ index 0000000..e84cfe8
 +      case 2: return Model::HolyGrailPlate;
 +      case 3: return Model::HolyGrailReverse;
 +      case 4: return Model::BossFrv1;
++      case 5: return Model::EhxShimmer;
 +      default: return Model::HolyGrailSpring;
 +    }
 +  }
@@ -1312,7 +1315,12 @@ index 0000000..e84cfe8
 +    revBuf_.assign(static_cast<size_t>(revMax), 0.0f);
 +    revWrite_ = 0;
 +
++    const int shimMax = static_cast<int>(std::ceil(sampleRate_ * 0.25)) + 64;
++    shimBuf_.assign(static_cast<size_t>(shimMax), 0.0f);
++    shimWrite_ = 0;
++
 +    dcCoeff_ = std::exp(-2.0f * 3.14159265358979323846f * 30.0f / static_cast<float>(sampleRate_));
++    shimHpCoeff_ = std::exp(-2.0f * 3.14159265358979323846f * 165.0f / static_cast<float>(sampleRate_));
 +    lfoInc_ = 0.72f / static_cast<float>(sampleRate_);
 +    reset();
 +    prepared_ = true;
@@ -1348,6 +1356,13 @@ index 0000000..e84cfe8
 +    revPhaseA_ = 0.0f;
 +    revPhaseB_ = 0.5f;
 +    revFbState_ = 0.0f;
++    std::fill(shimBuf_.begin(), shimBuf_.end(), 0.0f);
++    shimWrite_ = 0;
++    shimPhaseA_ = 0.0f;
++    shimPhaseB_ = 0.5f;
++    shimHpX_ = 0.0f;
++    shimHpY_ = 0.0f;
++    shimLp_ = 0.0f;
 +    tankStateL_ = tankStateR_ = 0.0f;
 +    dampL_ = dampR_ = 0.0f;
 +    tankDcX_ = {};
@@ -1376,9 +1391,15 @@ index 0000000..e84cfe8
 +    const float outAlpha = 1.0f - std::exp(-2.0f * 3.14159265358979323846f *
 +                                           std::min(cutHz * 1.15f, fs * 0.46f) / fs);
 +
-+    const float modAmp = (modEnabled_ && (model_ == Model::HolyGrailHall || model_ == Model::HolyGrailPlate))
-+                             ? (static_cast<float>(sampleRate_ / 29761.0) * (10.0f * modDepthNorm_))
-+                             : 0.0f;
++    const float modScale = (model_ == Model::EhxShimmer) ? 12.0f : 10.0f;
++    const float modAmp =
++        (modEnabled_ && (model_ == Model::HolyGrailHall || model_ == Model::HolyGrailPlate ||
++                         model_ == Model::EhxShimmer))
++            ? (static_cast<float>(sampleRate_ / 29761.0) * (modScale * modDepthNorm_))
++            : 0.0f;
++    const float shimCutHz = std::min(std::clamp(cutHz * 0.82f, 1100.0f, 8200.0f), fs * 0.44f);
++    const float shimLpAlpha =
++        1.0f - std::exp(-2.0f * 3.14159265358979323846f * shimCutHz / fs);
 +
 +    float inPeak = 0.0f;
 +    float outPeak = 0.0f;
@@ -1453,15 +1474,60 @@ index 0000000..e84cfe8
 +                                ? (0.35f + decayNorm_ * 0.58f)
 +                                : (model_ == Model::HolyGrailHall)
 +                                      ? (0.42f + decayNorm_ * 0.52f)
-+                                      : (model_ == Model::BossFrv1)
-+                                            ? (0.30f + decayNorm_ * 0.58f)
-+                                            : (0.28f + decayNorm_ * 0.58f);
++                                      : (model_ == Model::EhxShimmer)
++                                            ? (0.46f + decayNorm_ * 0.48f)
++                                            : (model_ == Model::BossFrv1)
++                                                  ? (0.30f + decayNorm_ * 0.58f)
++                                                  : (0.28f + decayNorm_ * 0.58f);
 +
 +        const float lfo = std::sin(lfoPhase_ * 6.28318530717958647692f);
 +        lfoPhase_ += lfoInc_;
 +        if (lfoPhase_ >= 1.0f) lfoPhase_ -= 1.0f;
 +
-+        float xL = diffused + decay * tankStateR_;
++        float fbToL = tankStateR_;
++        float fbToR = tankStateL_;
++        if (model_ == Model::EhxShimmer) {
++          // Dual-window equal-power +12 semitone (2x speed) pitch shifter inside the tank loop.
++          const int shimSize = static_cast<int>(shimBuf_.size());
++          const float shimWin = std::clamp(0.085f * fs, 1024.0f, static_cast<float>(shimSize - 16));
++          const float shimInc = 1.0f / shimWin;
++          const float shimRawIn = 0.92f * 0.5f * (tankStateL_ + tankStateR_) + 0.38f * diffused;
++          const float shimHp = shimRawIn - shimHpX_ + shimHpCoeff_ * shimHpY_;
++          shimHpX_ = shimRawIn;
++          shimHpY_ = flushDenorm(shimHp);
++          shimBuf_[static_cast<size_t>(shimWrite_)] = flushDenorm(std::tanh(shimHp * 0.9f) / 0.9f);
++
++          auto readOctave = [&](float phase) -> float {
++            // Delay sweeps shimWin -> 0 (+1 sample/sample read-head advance = +2x speed = +12 st).
++            const float delay = std::clamp(4.0f + (1.0f - phase) * (shimWin - 4.0f),
++                                           4.0f, static_cast<float>(shimSize - 4));
++            const float gain = std::sin(phase * 3.14159265358979323846f);
++            float pos = static_cast<float>(shimWrite_) - delay;
++            if (pos < 0.0f) pos += static_cast<float>(shimSize);
++            const int i0 = static_cast<int>(pos) % shimSize;
++            const int i1 = (i0 + 1) % shimSize;
++            const float frac = pos - std::floor(pos);
++            const float s = shimBuf_[static_cast<size_t>(i0)] +
++                            (shimBuf_[static_cast<size_t>(i1)] - shimBuf_[static_cast<size_t>(i0)]) * frac;
++            return s * gain;
++          };
++
++          const float octSum = readOctave(shimPhaseA_) + readOctave(shimPhaseB_);
++          shimPhaseA_ += shimInc;
++          shimPhaseB_ += shimInc;
++          if (shimPhaseA_ >= 1.0f) shimPhaseA_ -= 1.0f;
++          if (shimPhaseB_ >= 1.0f) shimPhaseB_ -= 1.0f;
++          if (++shimWrite_ >= shimSize) shimWrite_ = 0;
++
++          shimLp_ += (octSum - shimLp_) * shimLpAlpha;
++          const float shimOut = flushDenorm(std::tanh(shimLp_ * 0.95f) / 0.95f);
++          const float shimBlend = 0.48f + 0.20f * decayNorm_;
++          // Same-polarity injection keeps mono fold-down full while the asymmetric tank creates stereo width.
++          fbToL = (1.0f - shimBlend) * tankStateR_ + shimBlend * shimOut;
++          fbToR = (1.0f - shimBlend) * tankStateL_ + shimBlend * shimOut;
++        }
++
++        float xL = diffused + decay * fbToL;
 +        xL = modApL_.processAllpassMod(xL, 0.70f, lfo * modAmp);
 +        tankDelayL1_.write(xL);
 +        dampL_ += (tankDelayL1_.readLast() - dampL_) * dampAlpha;
@@ -1473,7 +1539,7 @@ index 0000000..e84cfe8
 +        tankDcY_[0] = dcL;
 +        tankStateL_ = flushDenorm(dcL);
 +
-+        float xR = diffused + decay * tankStateL_;
++        float xR = diffused + decay * fbToR;
 +        xR = modApR_.processAllpassMod(xR, 0.70f, -lfo * modAmp);
 +        tankDelayR1_.write(xR);
 +        dampR_ += (tankDelayR1_.readLast() - dampR_) * dampAlpha;
@@ -1607,6 +1673,12 @@ index 0000000..e84cfe8
 +  int revWrite_{0};
 +  float revPhaseA_{0.0f}, revPhaseB_{0.5f};
 +  float revFbState_{0.0f};
++  std::vector<float> shimBuf_;
++  int shimWrite_{0};
++  float shimPhaseA_{0.0f}, shimPhaseB_{0.5f};
++  float shimHpX_{0.0f}, shimHpY_{0.0f};
++  float shimLp_{0.0f};
++  float shimHpCoeff_{0.978f};
 +  float tankStateL_{0.0f}, tankStateR_{0.0f};
 +  float dampL_{0.0f}, dampR_{0.0f};
 +  std::array<float, 2> tankDcX_{}, tankDcY_{};
@@ -2277,10 +2349,10 @@ index 1f8373b..f4c1a36 100644
        }
      }
 diff --git a/plugin/src/ProcessorChain.cpp b/plugin/src/ProcessorChain.cpp
-index 8262dde..44c9018 100644
+index 8262dde..8909f14 100644
 --- a/plugin/src/ProcessorChain.cpp
 +++ b/plugin/src/ProcessorChain.cpp
-@@ -334,6 +334,132 @@ std::string TONE3000Processor::loadTone(const juce::String& toneJsonString,
+@@ -334,6 +334,140 @@ std::string TONE3000Processor::loadTone(const juce::String& toneJsonString,
    return blockId;
  }
  
@@ -2292,7 +2364,7 @@ index 8262dde..44c9018 100644
 +  tone->setProperty("format", isDelay ? "delay" : "reverb");
 +  tone->setProperty("gear", isDelay ? "delay" : "reverb");
 +  tone->setProperty("local", true);
-+  tone->setProperty("models_count", isDelay ? 2 : 5);
++  tone->setProperty("models_count", isDelay ? 2 : 6);
 +
 +  juce::Array<juce::var> models;
 +  auto addM = [&](int id, const char* name) {
@@ -2310,6 +2382,7 @@ index 8262dde..44c9018 100644
 +    addM(2, "EHX Holy Grail \xc2\xb7 Plate");
 +    addM(3, "EHX Holy Grail \xc2\xb7 Reverse");
 +    addM(4, "Boss FRV-1 ('63 Spring)");
++    addM(5, "EHX Shimmer (+1 Oct)");
 +  }
 +  tone->setProperty("models", models);
 +  return juce::JSON::toString(juce::var(tone.get()));
@@ -2324,7 +2397,7 @@ index 8262dde..44c9018 100644
 +    model = juce::jlimit(0, 1, model);
 +  } else if (normalized == "reverb") {
 +    type = ChainBlockType::REVERB;
-+    model = juce::jlimit(0, 4, model);
++    model = juce::jlimit(0, 5, model);
 +  } else {
 +    return "";
 +  }
@@ -2352,7 +2425,14 @@ index 8262dde..44c9018 100644
 +      block->mixNormalized = 0.34f;
 +    }
 +  } else {
-+    if (model == 4) {
++    if (model == 5) {
++      block->fxTime = 0.35f;
++      block->fxFeedback = 0.68f;
++      block->fxTone = 0.62f;
++      block->fxModEnabled = true;
++      block->fxModDepth = 0.42f;
++      block->mixNormalized = 0.40f;
++    } else if (model == 4) {
 +      block->fxTime = 0.52f;
 +      block->fxFeedback = 0.50f;
 +      block->fxTone = 0.62f;
@@ -2413,7 +2493,7 @@ index 8262dde..44c9018 100644
  std::string TONE3000Processor::landToneBlock(std::unique_ptr<ChainBlock> block,
                                               const juce::String& side, int index) {
    const std::string newId = block->id;
-@@ -344,9 +470,15 @@ std::string TONE3000Processor::landToneBlock(std::unique_ptr<ChainBlock> block,
+@@ -344,9 +478,15 @@ std::string TONE3000Processor::landToneBlock(std::unique_ptr<ChainBlock> block,
    else
      target.insert(target.begin() + index, std::move(block));
    alignBranchLaneLengths();
@@ -2430,7 +2510,7 @@ index 8262dde..44c9018 100644
    return newId;
  }
  
-@@ -380,10 +512,10 @@ std::string TONE3000Processor::duplicateChainBlock(const std::string& sourceBloc
+@@ -380,10 +520,10 @@ std::string TONE3000Processor::duplicateChainBlock(const std::string& sourceBloc
    auto clone = std::make_unique<ChainBlock>(newId, source->type);
    applyBlockSettings(*clone, serializeBlockSettings(*source));
    setToneOnBlock(*clone, source->toneId, source->toneJson, source->toneVar);
@@ -2444,7 +2524,7 @@ index 8262dde..44c9018 100644
    clone->applyDefaultMixOnLoad = false;  // the copied mix is a setting, not a default
  
    landToneBlock(std::move(clone), side, index);
-@@ -442,10 +574,12 @@ std::string TONE3000Processor::pasteChainBlock(const juce::String& side, int ind
+@@ -442,10 +582,12 @@ std::string TONE3000Processor::pasteChainBlock(const juce::String& side, int ind
    const juce::String toneJson = blockClipboardSettings.getProperty("toneJson").toString();
    setToneOnBlock(*block, blockClipboardSettings.getProperty("toneId", 0), toneJson,
                   juce::JSON::parse(toneJson));
@@ -2460,7 +2540,7 @@ index 8262dde..44c9018 100644
    block->applyDefaultMixOnLoad = false;  // the copied mix is a setting, not a default
  
    landToneBlock(std::move(block), side, index);
-@@ -976,15 +1110,19 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+@@ -976,15 +1118,19 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
    struct BlockRow {
      juce::String id;
      bool isInsert = false;
@@ -2481,7 +2561,7 @@ index 8262dde..44c9018 100644
      juce::var eq;
      bool rtFailed = false;
    };
-@@ -1019,11 +1157,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+@@ -1019,11 +1165,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
          // Drain the audio thread's failure flag; the RT path can't build
          // strings or write logs, so it gets reported below, outside the lock.
          row.rtFailed = block->rtProcessingFailed.exchange(false);
@@ -2495,7 +2575,7 @@ index 8262dde..44c9018 100644
          row.toneSummary = block->toneSummary;
          row.toneId = block->toneId;
          row.activeModelId = block->activeModelId;
-@@ -1048,6 +1188,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+@@ -1048,6 +1196,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
          }
          row.enabled = block->enabled;
          row.normalize = block->normalizeEnabled;
@@ -2509,7 +2589,7 @@ index 8262dde..44c9018 100644
          row.slimSize = block->namSlimSize;
          row.inputGain = block->inputGainNormalized;
          row.outputGain = block->outputGainNormalized;
-@@ -1094,6 +1241,8 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+@@ -1094,6 +1249,8 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
        }
  
        item->setProperty("kind", "tone");
@@ -2518,7 +2598,7 @@ index 8262dde..44c9018 100644
  
        // Slim tone summary, nested (not spread) so runtime fields never
        // collide with tone fields. Built once when the tone was set (see
-@@ -1126,6 +1275,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
+@@ -1126,6 +1283,13 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
        juce::DynamicObject::Ptr params = new juce::DynamicObject();
        params->setProperty("enabled", row.enabled);
        params->setProperty("normalize", row.normalize);
@@ -2532,7 +2612,7 @@ index 8262dde..44c9018 100644
        params->setProperty("slimSize", row.slimSize);
        params->setProperty("inputGain", row.inputGain);
        params->setProperty("outputGain", row.outputGain);
-@@ -1490,8 +1646,11 @@ bool TONE3000Processor::setBlockParam(const std::string& blockId, const juce::St
+@@ -1490,8 +1654,11 @@ bool TONE3000Processor::setBlockParam(const std::string& blockId, const juce::St
      return false;
  
    // Validate before recording history, so failed calls never leave an entry.
@@ -2546,14 +2626,14 @@ index 8262dde..44c9018 100644
    if (!isKnown) {
      DBG("setBlockParam: unknown param: " << param);
      return false;
-@@ -1505,6 +1664,23 @@ bool TONE3000Processor::setBlockParam(const std::string& blockId, const juce::St
+@@ -1505,6 +1672,23 @@ bool TONE3000Processor::setBlockParam(const std::string& blockId, const juce::St
      block->enabled = value > 0.5;
    } else if (param == "normalize") {
      block->normalizeEnabled = value > 0.5;
 +  } else if (param == "trails") {
 +    block->trailsEnabled = value > 0.5;
 +  } else if (param == "fxModel") {
-+    const int maxModel = block->type == ChainBlockType::DELAY ? 1 : 4;
++    const int maxModel = block->type == ChainBlockType::DELAY ? 1 : 5;
 +    const int m = juce::jlimit(0, maxModel, static_cast<int>(std::lround(value)));
 +    block->fxModel = m;
 +    block->activeModelId = m;
@@ -2570,7 +2650,7 @@ index 8262dde..44c9018 100644
    } else if (param == "inputGain") {
      block->inputGainNormalized = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
    } else if (param == "outputGain") {
-@@ -1683,9 +1859,10 @@ void TONE3000Processor::disableAllBlockSpectrums() {
+@@ -1683,9 +1867,10 @@ void TONE3000Processor::disableAllBlockSpectrums() {
        block->spectrum.setEnabled(false);
  }
  
@@ -3718,7 +3798,7 @@ index 695abe4..60e131f 100644
  }
  
 diff --git a/plugin/ui/core/Help.cpp b/plugin/ui/core/Help.cpp
-index 46733ce..3aa50b1 100644
+index 46733ce..dc3efa9 100644
 --- a/plugin/ui/core/Help.cpp
 +++ b/plugin/ui/core/Help.cpp
 @@ -177,6 +177,8 @@ std::map<Key, String> buildTable() {
@@ -3726,7 +3806,7 @@ index 46733ce..3aa50b1 100644
  
    // Chain gallery
 +  t[Key::addBuiltinFx] =
-+      U("Built-in FX: add a zero-latency Delay (DD-3 / Carbon Copy) or Reverb (Holy Grail Max / FRV-1) pedal offline.");
++      U("Built-in FX: add a zero-latency Delay (DD-3 / Carbon Copy) or Reverb (Holy Grail Max / FRV-1 / Shimmer) pedal offline.");
    t[Key::addTile] =
        U("Add Tone: browse TONE3000 for this slot, or drop a .nam or IR .wav file (or a folder of them). Right-click: paste / load file · drag: move.");
    t[Key::closeToneBrowser] = U("Close: back to the chain.");
@@ -4996,7 +5076,7 @@ index 8faeb64..b5a1b2e 100644
    std::unique_ptr<BrowsePanel> browsePanel_;
  };
 diff --git a/plugin/ui/views/block/BlockCard.cpp b/plugin/ui/views/block/BlockCard.cpp
-index e3a0261..253ab43 100644
+index e3a0261..879c02b 100644
 --- a/plugin/ui/views/block/BlockCard.cpp
 +++ b/plugin/ui/views/block/BlockCard.cpp
 @@ -3,6 +3,8 @@
@@ -5036,14 +5116,14 @@ index e3a0261..253ab43 100644
  constexpr float kImageBusyOpacity = 0.35f;
  const juce::Colour kNestedTrack(118, 118, 128);
  
-@@ -43,20 +53,129 @@ Knob::Options trimKnob(const char* label, const KnobScale& scale, float defaultV
+@@ -43,20 +53,132 @@ Knob::Options trimKnob(const char* label, const KnobScale& scale, float defaultV
  void pinBottom(juce::Component& child, int columnX, int columnW, int bottom) {
    child.setTopLeftPosition(columnX + (columnW - child.getWidth()) / 2, bottom - child.getHeight());
  }
 +
 +bool builtinHasMod(const ChainItem& block) {
 +  if (block.isDelay()) return true;
-+  if (block.isReverb()) return block.params.fxModel == 1 || block.params.fxModel == 2;
++  if (block.isReverb()) return block.params.fxModel == 1 || block.params.fxModel == 2 || block.params.fxModel == 5;
 +  return false;
 +}
 +
@@ -5081,9 +5161,12 @@ index e3a0261..253ab43 100644
 +      return {"HOLY GRAIL \xc2\xb7 REVERSE", "Dual Equal-Power Reverse Swell", "Swell", "Decay", "Tone",
 +              &scales::percent(), false};
 +    case 4:
-+    default:
 +      return {"BOSS FRV-1", "'63 Tube Spring Simulation", "Dwell", "Mixer", "Tone",
 +              &scales::percent(), false};
++    case 5:
++    default:
++      return {"EHX SHIMMER", "Classic +1 Octave Harmonic Reverb", "Pre-Dly", "Decay", "Tone",
++              &scales::percent(), true};
 +  }
 +}
  }  // namespace
@@ -5168,7 +5251,7 @@ index e3a0261..253ab43 100644
                  active_ ? theme::kWhite : theme::kGray);
    }
  
-@@ -75,7 +194,11 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
+@@ -75,7 +197,11 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
        out_(trimKnob("Out", scales::gainDb(), 0.5f, help::Key::blockOut)),
        mix_(trimKnob("Mix", scales::percent(), 1.0f, help::Key::blockMix)),
        image_(services.images),
@@ -5181,7 +5264,7 @@ index e3a0261..253ab43 100644
    setOpaque(false);
    buildHeader();
    buildBody();
-@@ -90,12 +213,14 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
+@@ -90,12 +216,14 @@ BlockCard::BlockCard(Services& services, const ChainItem& block, bool namDownstr
    slimFull_ = isSlimSizeFull(block_.params.slimSize);
    eqOn_ = block_.params.eq.enabled;
    eqPre_ = block_.params.eq.pre;
@@ -5198,7 +5281,7 @@ index e3a0261..253ab43 100644
  
    setSize(kWidth, kHeight);
  }
-@@ -107,17 +232,32 @@ BlockCard::~BlockCard() {
+@@ -107,17 +235,32 @@ BlockCard::~BlockCard() {
  
  // Construction
  void BlockCard::buildHeader() {
@@ -5231,7 +5314,7 @@ index e3a0261..253ab43 100644
    addAndMakeVisible(eqPill_);
    eqPill_.setInterceptsMouseClicks(false, true);
    eqPower_.onClick = [this] {
-@@ -138,10 +278,13 @@ void BlockCard::buildHeader() {
+@@ -138,10 +281,13 @@ void BlockCard::buildHeader() {
  
    auto viewStyle = SegmentedText::selection();
    viewStyle.track = kNestedTrack.withAlpha(0.24f);
@@ -5247,7 +5330,7 @@ index e3a0261..253ab43 100644
        viewStyle);
    eqView_->onCellClick = [this](int index) {
      eqViewMode_ = index == 0 ? BlockEqView::View::sliders : BlockEqView::View::graph;
-@@ -175,15 +318,60 @@ void BlockCard::buildBody() {
+@@ -175,15 +321,60 @@ void BlockCard::buildBody() {
    in_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "inputGain", static_cast<double>(v)); };
    out_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "outputGain", static_cast<double>(v)); };
    mix_.onChange = [this](float v) { services_.chain.setBlockParam(block_.blockId, "mix", static_cast<double>(v)); };
@@ -5310,7 +5393,7 @@ index e3a0261..253ab43 100644
    body_.addChildComponent(normalizeWrap_);
  
    image_.setCornerRadius(kImageRadius);
-@@ -215,7 +403,8 @@ void BlockCard::buildBody() {
+@@ -215,7 +406,8 @@ void BlockCard::buildBody() {
  
  // Sync from native
  void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
@@ -5320,7 +5403,7 @@ index e3a0261..253ab43 100644
    block_ = block;
    namDownstream_ = namDownstream;
  
-@@ -225,6 +414,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+@@ -225,6 +417,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
    slimFull_ = isSlimSizeFull(block_.params.slimSize);
    eqOn_ = block_.params.eq.enabled;
    eqPre_ = block_.params.eq.pre;
@@ -5329,7 +5412,7 @@ index e3a0261..253ab43 100644
  
    if (toneChanged) {
      // Swap: orphan any in-flight fetch, drop the stale payload, refetch.
-@@ -241,8 +432,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
+@@ -241,8 +435,8 @@ void BlockCard::setBlock(const ChainItem& block, bool namDownstream) {
      switchingModel_ = false;
      // With the info panel already open (swap from the detail view) the fetch
      // runs foreground so its loading / error UI behaves as before.
@@ -5340,7 +5423,7 @@ index e3a0261..253ab43 100644
    }
    syncFromBlock();
  }
-@@ -260,7 +451,12 @@ void BlockCard::syncFromBlock() {
+@@ -260,7 +454,12 @@ void BlockCard::syncFromBlock() {
    // (The knob's default is fixed at construction, so the reset hook covers
    // the IR case.)
    mix_.onReset = nullptr;
@@ -5354,7 +5437,7 @@ index e3a0261..253ab43 100644
      mix_.onReset = [this] {
        mix_.setValue(0.5f);
        services_.chain.setBlockParam(block_.blockId, "mix", 0.5);
-@@ -286,12 +482,50 @@ void BlockCard::syncFromBlock() {
+@@ -286,12 +485,50 @@ void BlockCard::syncFromBlock() {
      eqEditor_->setSampleRate(services_.chain.state().sampleRate);
    }
  
@@ -5405,7 +5488,7 @@ index e3a0261..253ab43 100644
  void BlockCard::syncHeader() {
    // NAM size chrome: with per-block choice on, the LITE/FULL toggle; off,
    // a locked chip that only appears when the block differs from the default.
-@@ -308,10 +542,14 @@ void BlockCard::syncHeader() {
+@@ -308,10 +545,14 @@ void BlockCard::syncHeader() {
    if (signature != sizeSignature_) {
      sizeSignature_ = signature;
      size_.reset();
@@ -5421,7 +5504,7 @@ index e3a0261..253ab43 100644
        size_->onCellClick = [this](int index) {
          slimFull_ = index == 1;
          services_.chain.setBlockSlimSize(block_.blockId, slimFull_ ? kSlimSizeFull : kSlimSizeLite);
-@@ -322,7 +560,7 @@ void BlockCard::syncHeader() {
+@@ -322,7 +563,7 @@ void BlockCard::syncHeader() {
        // the setting.
        size_ = std::make_unique<SegmentedText>(
            std::vector<SegmentedText::Cell>{{slimFull_ ? "FULL" : "LITE", help::Key::blockSizeChip}},
@@ -5430,7 +5513,7 @@ index e3a0261..253ab43 100644
        size_->setInteractive(false);
      }
      if (size_) addAndMakeVisible(*size_);
-@@ -333,6 +571,9 @@ void BlockCard::syncHeader() {
+@@ -333,6 +574,9 @@ void BlockCard::syncHeader() {
    calibration_->setVisible(showCalibration);
    calibration_->set(block_.inputLevelDbu.has_value());
  
@@ -5440,7 +5523,7 @@ index e3a0261..253ab43 100644
    // EQ is shaping this block's audio: powered and not flat. Optimistic power
    // so the header glow reacts to the toggle immediately.
    eq_.setArmed(eqOn_ && !block_.params.eq.isFlat());
-@@ -380,7 +621,7 @@ void BlockCard::syncModelSelect() {
+@@ -380,7 +624,7 @@ void BlockCard::syncModelSelect() {
      for (const auto& m : models_) options.push_back({juce::String(m.id), m.name});
    }
    select_.setOptions(std::move(options));
@@ -5449,7 +5532,7 @@ index e3a0261..253ab43 100644
    select_.setTotalCount(isLocal() ? static_cast<int>(block_.tone.models.size()) : block_.tone.catalogModelCount());
    select_.setLoading(modelsLoading_);
    // Switching catalog models re-downloads through native with a Bearer
-@@ -459,14 +700,7 @@ void BlockCard::setShowInfo(bool show) {
+@@ -459,14 +703,7 @@ void BlockCard::setShowInfo(bool show) {
  }
  
  void BlockCard::setBodyView() {
@@ -5465,7 +5548,7 @@ index e3a0261..253ab43 100644
    syncHeader();
    syncMeta();
    setSize(kWidth, preferredHeight());
-@@ -510,7 +744,11 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+@@ -510,7 +747,11 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
      centreAt(*size_, x);
      x += size_->getWidth() + kHeaderGap;
    }
@@ -5478,7 +5561,7 @@ index e3a0261..253ab43 100644
  
    // Right cluster, laid right to left; EQ stays rightmost in its pill so
    // opening grows left only.
-@@ -543,33 +781,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
+@@ -543,33 +784,33 @@ void BlockCard::layoutHeader(juce::Rectangle<int> header) {
  
  void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
    const auto content = body.reduced(kBodyPadding);
@@ -5521,7 +5604,7 @@ index e3a0261..253ab43 100644
  
    // Centre column: artwork + meta on top, the picker spanning the bottom.
    const int centreX = x + knobW + kBodyGap;
-@@ -577,15 +815,35 @@ void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
+@@ -577,15 +818,35 @@ void BlockCard::layoutToneBody(juce::Rectangle<int> body) {
    selectWrap_.setBounds(centreX, bottom - kSelectHeight, centreW, kSelectHeight);
    select_.setBounds(selectWrap_.getLocalBounds());
  
@@ -5566,7 +5649,7 @@ index e3a0261..253ab43 100644
  }
  
  int BlockCard::layoutInfoBody(juce::Rectangle<int> body) {
-@@ -626,7 +884,7 @@ void BlockCard::paintOverChildren(juce::Graphics& g) {
+@@ -626,7 +887,7 @@ void BlockCard::paintOverChildren(juce::Graphics& g) {
  
  // TONE3000
  void BlockCard::fetchInfo(bool background) {
@@ -5575,7 +5658,7 @@ index e3a0261..253ab43 100644
    if (!background) {
      infoLoading_ = true;
      infoError_.clear();
-@@ -660,7 +918,7 @@ void BlockCard::fetchInfo(bool background) {
+@@ -660,7 +921,7 @@ void BlockCard::fetchInfo(bool background) {
  }
  
  void BlockCard::fetchModels() {
@@ -5584,7 +5667,7 @@ index e3a0261..253ab43 100644
    modelsLoading_ = true;
    syncModelSelect();
    services_.session.listToneModels(
-@@ -712,6 +970,17 @@ void BlockCard::toggleFavorite() {
+@@ -712,6 +973,17 @@ void BlockCard::toggleFavorite() {
  void BlockCard::switchModel(const juce::String& idText) {
    if (switchingModel_) return;
    const int newId = idText.getIntValue();
@@ -5698,7 +5781,7 @@ index 13ebf36..7ae7418 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/AddTile.cpp b/plugin/ui/views/gallery/AddTile.cpp
-index 32258ec..9eb334f 100644
+index 32258ec..706bb34 100644
 --- a/plugin/ui/views/gallery/AddTile.cpp
 +++ b/plugin/ui/views/gallery/AddTile.cpp
 @@ -1,13 +1,53 @@
@@ -5774,7 +5857,7 @@ index 32258ec..9eb334f 100644
  }
  
  void AddTile::setRouting(Routing routing) {
-@@ -33,15 +81,68 @@ void AddTile::open() {
+@@ -33,15 +81,72 @@ void AddTile::open() {
    if (onAdd) onAdd(blockId());
  }
  
@@ -5803,6 +5886,8 @@ index 32258ec..9eb334f 100644
 +       [addBuiltin] { addBuiltin("reverb", 0); }},
 +      {juce::String::fromUTF8("Reverb \xc2\xb7 Boss FRV-1 ('63 Spring)"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 4); }},
++      {juce::String::fromUTF8("Reverb \xc2\xb7 EHX Shimmer (+1 Oct)"), Icon::Plus, help::Key::fxModel,
++       [addBuiltin] { addBuiltin("reverb", 5); }},
 +  };
 +  fxMenu_ = std::make_unique<ContextMenu>(std::move(items), kFxMenuMetrics);
 +  if (fxBtn_)
@@ -5825,6 +5910,8 @@ index 32258ec..9eb334f 100644
 +       [addBuiltin] { addBuiltin("reverb", 0); }},
 +      {juce::String::fromUTF8("Reverb \xc2\xb7 Boss FRV-1 ('63 Spring)"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 4); }},
++      {juce::String::fromUTF8("Reverb \xc2\xb7 EHX Shimmer (+1 Oct)"), Icon::Plus, help::Key::fxModel,
++       [addBuiltin] { addBuiltin("reverb", 5); }},
        {"Paste", Icon::ClipboardPaste, help::Key::pasteBlock,
 -       [this] { if (onPaste) onPaste(blockId()); }, /*disabled=*/!canPaste_},
 +       [cb = onPaste, id = blockId()] {
@@ -6054,7 +6141,7 @@ index a2e055f..d3cf144 100644
    std::function<void(const std::string& afterBlockId)> onSetBranch;
    std::function<void()> onClearBranch;
 diff --git a/plugin/ui/views/gallery/ToneTile.cpp b/plugin/ui/views/gallery/ToneTile.cpp
-index f7c9939..b3c60f9 100644
+index f7c9939..b25c1fe 100644
 --- a/plugin/ui/views/gallery/ToneTile.cpp
 +++ b/plugin/ui/views/gallery/ToneTile.cpp
 @@ -1,6 +1,9 @@
@@ -6086,7 +6173,7 @@ index f7c9939..b3c60f9 100644
    swap_.onClick = [this] { if (onSwap) onSwap(blockId()); };
    remove_.onClick = [this] { this->services().chain.removeBlock(blockId()); };
  
-@@ -58,12 +63,48 @@ ToneTile::~ToneTile() {
+@@ -58,12 +63,50 @@ ToneTile::~ToneTile() {
    removeMouseListener(&hover_);
  }
  
@@ -6100,6 +6187,7 @@ index f7c9939..b3c60f9 100644
 +      case 2: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Plate");
 +      case 3: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Reverse");
 +      case 4: return "Boss FRV-1";
++      case 5: return "EHX Shimmer";
 +      default: return "Built-in Reverb";
 +    }
 +  }
@@ -6116,6 +6204,7 @@ index f7c9939..b3c60f9 100644
 +      case 2: return "HG PLATE";
 +      case 3: return "HG REVERSE";
 +      case 4: return "FRV-1";
++      case 5: return "SHIMMER";
 +      default: return "REVERB";
 +    }
 +  }
@@ -6138,7 +6227,7 @@ index f7c9939..b3c60f9 100644
    syncState();
  }
  
-@@ -126,12 +167,27 @@ void ToneTile::resized() {
+@@ -126,12 +169,27 @@ void ToneTile::resized() {
    retry_.setBounds(box.withSizeKeepingCentre(retry_.getWidth(), retry_.getHeight()));
  
    chrome_.setBounds(box.withHeight(kChromeHeight));
@@ -6172,7 +6261,7 @@ index f7c9939..b3c60f9 100644
  
    ledSlot_.setTopLeftPosition(getWidth() - kLedInset - BlockLed::kSize,
                                getHeight() - kLedInset - BlockLed::kSize);
-@@ -146,9 +202,42 @@ void ToneTile::paint(juce::Graphics& g) {
+@@ -146,9 +204,42 @@ void ToneTile::paint(juce::Graphics& g) {
  }
  
  void ToneTile::paintOverChildren(juce::Graphics& g) {
