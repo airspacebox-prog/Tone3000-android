@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.2（優化版）：BLE MIDI 改為純 BLE 掃描 + openBluetoothDevice() 直連（已移除 createBond 自動配對，避免手機端誤切成藍牙鍵盤模式，並保留真實斷線監聽）；修復 Preset PC / MIDI Mapping CC 文字截斷（完整顯示 PC 0 / CC 21）、新增 Android MIDI Mapping 與生命週期即時自動存檔（重開不遺失）；並包含 EHX Shimmer (+1 Oct)、方塊「插入」圖示（開關 / 插入 / 切換 / 刪除）、Android SAF 資料夾同步、單聲道方塊 270 × 270 px、Delay/Reverb 標籤 ×2。完整包含 BleMidiBridge.java / PresetStorageBridge.java / AndroidAudioAffinity.h / DelayEngine.h / ReverbEngine.h / NamA2Engine.cpp，已通過全新 clone 零缺檔驗證。'
+                    ? 'Patch v5.2（優化版）：BLE MIDI 改為純 BLE 掃描 + openBluetoothDevice() 直連並加上完整 Logcat／視窗即時診斷追蹤（含連接埠資訊、原始 HEX 封包、JNI/音訊排程計數與一鍵 Copy Log）；修復 Preset PC / MIDI Mapping CC 文字截斷（完整顯示 PC 0 / CC 21）、新增 Android MIDI Mapping 與生命週期即時自動存檔；並包含 EHX Shimmer (+1 Oct)、方塊「插入」圖示（開關 / 插入 / 切換 / 刪除）、Android SAF 資料夾同步、單聲道方塊 270 × 270 px、Delay/Reverb 標籤 ×2。完整包含 BleMidiBridge.java / PresetStorageBridge.java / AndroidAudioAffinity.h / DelayEngine.h / ReverbEngine.h / NamA2Engine.cpp，已通過全新 clone 零缺檔驗證。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
