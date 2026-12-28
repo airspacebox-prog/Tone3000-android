@@ -3718,7 +3718,7 @@ index 695abe4..60e131f 100644
  }
  
 diff --git a/plugin/ui/core/Help.cpp b/plugin/ui/core/Help.cpp
-index 46733ce..a253e7e 100644
+index 46733ce..3aa50b1 100644
 --- a/plugin/ui/core/Help.cpp
 +++ b/plugin/ui/core/Help.cpp
 @@ -177,6 +177,8 @@ std::map<Key, String> buildTable() {
@@ -3730,7 +3730,15 @@ index 46733ce..a253e7e 100644
    t[Key::addTile] =
        U("Add Tone: browse TONE3000 for this slot, or drop a .nam or IR .wav file (or a folder of them). Right-click: paste / load file · drag: move.");
    t[Key::closeToneBrowser] = U("Close: back to the chain.");
-@@ -235,6 +237,13 @@ std::map<Key, String> buildTable() {
+@@ -188,6 +190,7 @@ std::map<Key, String> buildTable() {
+       U("Load Folder: pick a folder of .nam or .wav files; loads as one multi-model block.");
+   t[Key::blockPower] = U("Power: bypass this block.");
+   t[Key::retryLoad] = U("Retry: re-download this model.");
++  t[Key::insertBeforeBlock] = U("Insert: place an empty slot before this block.");
+   t[Key::swapTone] = U("Swap: replace this tone, keeping its slot.");
+   t[Key::removeBlock] = U("Remove: delete this block.");
+   t[Key::panLeft] = knobDesktop("Pan L", "Left chain, hard left ↔ center.");
+@@ -235,6 +238,13 @@ std::map<Key, String> buildTable() {
    t[Key::shareTone] = U("Share: copy TONE3000 link.");
    t[Key::modelSelectSignedOut] = U("Models: sign in to TONE3000 to switch models.");
    t[Key::backToChain] = U("Back: chain overview.");
@@ -3745,19 +3753,20 @@ index 46733ce..a253e7e 100644
    // EQ editor
    t[Key::eqFader] = kTouch ? U("Band Fader: gain, ±15 dB. drag: adjust · double tap: reset.")
 diff --git a/plugin/ui/core/Help.h b/plugin/ui/core/Help.h
-index 7f96b8f..eb663e6 100644
+index 7f96b8f..6fdb4f6 100644
 --- a/plugin/ui/core/Help.h
 +++ b/plugin/ui/core/Help.h
-@@ -32,7 +32,7 @@ enum class Key {
+@@ -32,14 +32,15 @@ enum class Key {
    // Sign-in screen
    signInBack, signInCopyLink, signInPhone, signInNewCode, signInRetry, signInDismiss,
    // Chain gallery
 -  addTile, closeToneBrowser, copyBlock, pasteBlock, loadFileTile, loadFolderTile, blockPower,
+-  retryLoad, swapTone, removeBlock, panLeft, panRight, panLink, monoSum, panMonoSum, soloLeft,
 +  addTile, addBuiltinFx, closeToneBrowser, copyBlock, pasteBlock, loadFileTile, loadFolderTile, blockPower,
-   retryLoad, swapTone, removeBlock, panLeft, panRight, panLink, monoSum, panMonoSum, soloLeft,
++  retryLoad, insertBeforeBlock, swapTone, removeBlock, panLeft, panRight, panLink, monoSum, panMonoSum, soloLeft,
    soloRight, invertLeft, invertRight, swapChains, branchGap, branchJunction,
    // Block card
-@@ -40,6 +40,7 @@ enum class Key {
+   blockIn, blockOut, blockOutIr, blockMix, blockNormalize, blockNormalizeOverridden, blockSize,
    blockSizeChip, blockCalibrated, blockUncalibrated, eqToggle, toneInfo, toneInfoLogin, viewOnT3k,
    favoriteTone, unfavoriteTone, eqSlidersView, eqCurveView, eqReset, eqPre, eqPower, shareTone,
    modelSelectSignedOut, backToChain,
@@ -5886,7 +5895,7 @@ index f6c0e13..31c4ba2 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/ChainView.cpp b/plugin/ui/views/gallery/ChainView.cpp
-index 24177d8..9f768c5 100644
+index 24177d8..d12d495 100644
 --- a/plugin/ui/views/gallery/ChainView.cpp
 +++ b/plugin/ui/views/gallery/ChainView.cpp
 @@ -4,6 +4,7 @@
@@ -5906,8 +5915,34 @@ index 24177d8..9f768c5 100644
  
  template <typename T>
  void arrayMove(std::vector<T>& v, int from, int to) {
-@@ -98,6 +99,9 @@ ChainView::ChainView(Services& services)
+@@ -96,8 +97,35 @@ ChainView::ChainView(Services& services)
+   for (auto* l : {&left_, &right_}) {
+     const auto side = l->side();
      l->onOpen = [this](const std::string& id) { if (onOpenBlock) onOpenBlock(id); };
++    l->onInsertBefore = [this, l](const std::string& id) {
++      juce::Component::SafePointer<ChainView> safeThis(this);
++      juce::MessageManager::callAsync([safeThis, this, l, id] {
++        if (safeThis == nullptr) return;
++        const auto& items = l->items();
++        int targetIdx = -1;
++        int insertIdx = -1;
++        for (int i = 0; i < static_cast<int>(items.size()); ++i) {
++          const auto& item = items[static_cast<size_t>(i)];
++          if (item.blockId == id) targetIdx = i;
++          if (item.isInsert) insertIdx = i;  // pick the last insert slot so earlier ones stay put
++        }
++        if (targetIdx < 0 || insertIdx < 0) return;
++        if (targetIdx > 0 && items[static_cast<size_t>(targetIdx - 1)].isInsert) return;
++        std::vector<std::string> order;
++        order.reserve(items.size());
++        for (const auto& item : items) order.push_back(item.blockId);
++        std::string insertId = std::move(order[static_cast<size_t>(insertIdx)]);
++        order.erase(order.begin() + insertIdx);
++        if (insertIdx < targetIdx) --targetIdx;
++        order.insert(order.begin() + targetIdx, std::move(insertId));
++        services_.chain.reorderBlocks(order);
++      });
++    };
      l->onSwap = [this, side](const std::string& id) { if (onSelectTone) onSelectTone(side, id); };
      l->onAdd = [this, side](const std::string& id) { if (onSelectTone) onSelectTone(side, id); };
 +    l->onAddBuiltin = [this](const std::string& id, const juce::String& kind, int model) {
@@ -5916,7 +5951,7 @@ index 24177d8..9f768c5 100644
      l->onPaste = [this, side](int index) { services_.chain.pasteBlock(side, index); };
      l->onSetBranch = [this, side](const std::string& after) { services_.chain.setBranch(side, after); };
      l->onClearBranch = [this] { services_.chain.clearBranch(); };
-@@ -109,7 +113,17 @@ ChainView::ChainView(Services& services)
+@@ -109,7 +137,17 @@ ChainView::ChainView(Services& services)
  
  ChainView::~ChainView() { services_.chain.removeListener(this); }
  
@@ -5935,7 +5970,7 @@ index 24177d8..9f768c5 100644
  
  // State
  void ChainView::chainChanged(const ChainState&) { syncFromNative(); }
-@@ -180,6 +194,9 @@ void ChainView::resized() {
+@@ -180,6 +218,9 @@ void ChainView::resized() {
    if (stereo()) rail_.setBounds(area.removeFromLeft(StereoPanRail::kWidth).withSizeKeepingCentre(
        StereoPanRail::kWidth, rail_.getHeight()));
    scroller_->setBounds(area);
@@ -5945,7 +5980,7 @@ index 24177d8..9f768c5 100644
    layoutColumn();
  }
  
-@@ -241,7 +258,7 @@ void ChainView::paint(juce::Graphics& g) {
+@@ -241,7 +282,7 @@ void ChainView::paint(juce::Graphics& g) {
    // first tile (the lane's edge-fade inset).
    const auto font = Fonts::mono(kTitleSize);
    const int x = scroller_->getX() + gallery::kEdgeFadeWidth;
@@ -5984,10 +6019,10 @@ index 8dcc86e..c7e217b 100644
  // Lucide's circle-plus draws its circle at r=10 inside the 24-unit viewBox,
  // so the visible ring sits 2/24 of the rendered size in from the icon's
 diff --git a/plugin/ui/views/gallery/GalleryLane.cpp b/plugin/ui/views/gallery/GalleryLane.cpp
-index d5bd789..350e20a 100644
+index d5bd789..95f4f74 100644
 --- a/plugin/ui/views/gallery/GalleryLane.cpp
 +++ b/plugin/ui/views/gallery/GalleryLane.cpp
-@@ -143,6 +143,9 @@ void GalleryLane::adoptTile(std::unique_ptr<GalleryTile> tile) {
+@@ -143,11 +143,15 @@ void GalleryLane::adoptTile(std::unique_ptr<GalleryTile> tile) {
  void GalleryLane::wire(GalleryTile& tile) {
    if (auto* add = dynamic_cast<AddTile*>(&tile)) {
      add->onAdd = [this](const std::string& id) { if (onAdd) onAdd(id); };
@@ -5997,21 +6032,29 @@ index d5bd789..350e20a 100644
      add->onPaste = [this](const std::string& id) {
        if (onPaste) onPaste(indexOf(id));
      };
+   } else if (auto* tone = dynamic_cast<ToneTile*>(&tile)) {
+     tone->onOpen = [this](const std::string& id) { if (onOpen) onOpen(id); };
++    tone->onInsertBefore = [this](const std::string& id) { if (onInsertBefore) onInsertBefore(id); };
+     tone->onSwap = [this](const std::string& id) { if (onSwap) onSwap(id); };
+   }
+ }
 diff --git a/plugin/ui/views/gallery/GalleryLane.h b/plugin/ui/views/gallery/GalleryLane.h
-index a2e055f..1ff14c4 100644
+index a2e055f..d3cf144 100644
 --- a/plugin/ui/views/gallery/GalleryLane.h
 +++ b/plugin/ui/views/gallery/GalleryLane.h
-@@ -50,6 +50,8 @@ public:
+@@ -49,7 +49,9 @@ public:
+   GalleryTile* tileFor(const std::string& blockId) const;
    int indexOf(const std::string& blockId) const;
  
-   std::function<void(const std::string& blockId)> onOpen, onSwap, onAdd;
+-  std::function<void(const std::string& blockId)> onOpen, onSwap, onAdd;
++  std::function<void(const std::string& blockId)> onOpen, onInsertBefore, onSwap, onAdd;
 +  std::function<void(const std::string& blockId, const juce::String& effectKind, int model)>
 +      onAddBuiltin;
    std::function<void(int index)> onPaste;
    std::function<void(const std::string& afterBlockId)> onSetBranch;
    std::function<void()> onClearBranch;
 diff --git a/plugin/ui/views/gallery/ToneTile.cpp b/plugin/ui/views/gallery/ToneTile.cpp
-index f7c9939..8312a62 100644
+index f7c9939..b3c60f9 100644
 --- a/plugin/ui/views/gallery/ToneTile.cpp
 +++ b/plugin/ui/views/gallery/ToneTile.cpp
 @@ -1,6 +1,9 @@
@@ -6024,7 +6067,26 @@ index f7c9939..8312a62 100644
  #include "core/Help.h"
  #include "core/Icons.h"
  #include "core/Paint.h"
-@@ -58,12 +61,48 @@ ToneTile::~ToneTile() {
+@@ -24,6 +27,7 @@ ToneTile::ToneTile(Services& services, const ChainItem& block, int size)
+       block_(block),
+       image_(services.images),
+       power_(Icon::Power, ChromeIconButton::Tone::power, help::Key::blockPower),
++      insert_(Icon::Plus, ChromeIconButton::Tone::plain, help::Key::insertBeforeBlock),
+       swap_(Icon::ArrowLeftRight, ChromeIconButton::Tone::plain, help::Key::swapTone),
+       remove_(Icon::Trash2, ChromeIconButton::Tone::plain, help::Key::removeBlock),
+       glow_(services.meters, MeterStore::blockOutId(block.blockId)),
+@@ -37,8 +41,9 @@ ToneTile::ToneTile(Services& services, const ChainItem& block, int size)
+   retry_.onRetry = [this] { this->services().modelLoads.retry(blockId()); };
+ 
+   addAndMakeVisible(chrome_);
+-  for (auto* b : {&power_, &swap_, &remove_}) chrome_.addAndMakeVisible(*b);
++  for (auto* b : {&power_, &insert_, &swap_, &remove_}) chrome_.addAndMakeVisible(*b);
+   power_.onClick = [this] { togglePower(); };
++  insert_.onClick = [this] { if (onInsertBefore) onInsertBefore(blockId()); };
+   swap_.onClick = [this] { if (onSwap) onSwap(blockId()); };
+   remove_.onClick = [this] { this->services().chain.removeBlock(blockId()); };
+ 
+@@ -58,12 +63,48 @@ ToneTile::~ToneTile() {
    removeMouseListener(&hover_);
  }
  
@@ -6076,24 +6138,41 @@ index f7c9939..8312a62 100644
    syncState();
  }
  
-@@ -127,11 +166,11 @@ void ToneTile::resized() {
+@@ -126,12 +167,27 @@ void ToneTile::resized() {
+   retry_.setBounds(box.withSizeKeepingCentre(retry_.getWidth(), retry_.getHeight()));
  
    chrome_.setBounds(box.withHeight(kChromeHeight));
-   const int y = kChromePad;
+-  const int y = kChromePad;
 -  power_.setBounds(kChromePad, y, theme::kIconBoxSize, theme::kIconBoxSize);
 -  remove_.setBounds(getWidth() - kChromePad - theme::kIconBoxSize, y, theme::kIconBoxSize,
 -                    theme::kIconBoxSize);
 -  swap_.setBounds(remove_.getX() - kChromeGap - theme::kIconBoxSize, y, theme::kIconBoxSize,
 -                  theme::kIconBoxSize);
-+  power_.setBounds(kChromePad, y, kChromeButtonSize, kChromeButtonSize);
-+  remove_.setBounds(getWidth() - kChromePad - kChromeButtonSize, y, kChromeButtonSize,
-+                    kChromeButtonSize);
-+  swap_.setBounds(remove_.getX() - kChromeGap - kChromeButtonSize, y, kChromeButtonSize,
-+                  kChromeButtonSize);
++  const int w = getWidth();
++  const int pad = kChromePad;
++  const int minGap = design::kCoarsePointer ? 6 : 8;
++  int gap = kChromeGap;
++  int btnSize = kChromeButtonSize;
++  if (4 * btnSize + 3 * gap + 2 * pad > w) {
++    gap = minGap;
++    btnSize = std::max(24, (w - 2 * pad - 3 * gap) / 4);
++  }
++  const int totalSpan = 4 * btnSize + 3 * gap;
++  const int leftover = std::max(0, w - 2 * pad - totalSpan);
++  const int y = kChromePad + std::max(0, (kChromeHeight - 2 * kChromePad - btnSize) / 2);
++  // Left-to-right order: Power / Insert / Swap / Remove.
++  const int x0 = pad;
++  const int x1 = x0 + btnSize + gap;
++  const int x2 = x1 + btnSize + gap + leftover;
++  const int x3 = x2 + btnSize + gap;
++  power_.setBounds(x0, y, btnSize, btnSize);
++  insert_.setBounds(x1, y, btnSize, btnSize);
++  swap_.setBounds(x2, y, btnSize, btnSize);
++  remove_.setBounds(x3, y, btnSize, btnSize);
  
    ledSlot_.setTopLeftPosition(getWidth() - kLedInset - BlockLed::kSize,
                                getHeight() - kLedInset - BlockLed::kSize);
-@@ -146,9 +185,42 @@ void ToneTile::paint(juce::Graphics& g) {
+@@ -146,9 +202,42 @@ void ToneTile::paint(juce::Graphics& g) {
  }
  
  void ToneTile::paintOverChildren(juce::Graphics& g) {
@@ -6138,9 +6217,16 @@ index f7c9939..8312a62 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/ToneTile.h b/plugin/ui/views/gallery/ToneTile.h
-index 2eec71f..2092b1d 100644
+index 2eec71f..a6b7748 100644
 --- a/plugin/ui/views/gallery/ToneTile.h
 +++ b/plugin/ui/views/gallery/ToneTile.h
+@@ -1,5 +1,5 @@
+ // Gallery view of a chain block (GalleryBlock.tsx): a square tone image
+-// with quick actions (power / swap / trash) revealed along the top edge on
++// with quick actions (power / insert / swap / trash) revealed along the top edge on
+ // hover, the clip latch bottom-right and the inset energy glow. Loading
+ // dots while the model downloads, a Retry badge if the download failed.
+ #pragma once
 @@ -7,6 +7,8 @@
  #include <juce_gui_basics/juce_gui_basics.h>
  
@@ -6164,6 +6250,24 @@ index 2eec71f..2092b1d 100644
    static constexpr int kLedInset = 8;
    static constexpr int kGlyphSize = 64;
  
+@@ -34,6 +37,8 @@ public:
+   const ChainItem& block() const { return block_; }
+ 
+   std::function<void(const std::string& blockId)> onOpen;
++  // Insert: move an empty insert slot directly before this block.
++  std::function<void(const std::string& blockId)> onInsertBefore;
+   // Swap: launch the Select flow to replace this block's tone in place.
+   std::function<void(const std::string& blockId)> onSwap;
+ 
+@@ -87,7 +92,7 @@ private:
+     void paint(juce::Graphics& g) override;
+   };
+   Strip chrome_;
+-  ChromeIconButton power_, swap_, remove_;
++  ChromeIconButton power_, insert_, swap_, remove_;
+   EnergyGlow glow_;
+   // The LED shows itself while the clip is latched; the slot hides while
+   // the tile is a drop target.
 diff --git a/plugin/ui/views/settings/PluginSettingsPage.cpp b/plugin/ui/views/settings/PluginSettingsPage.cpp
 index 428a10d..53b5d11 100644
 --- a/plugin/ui/views/settings/PluginSettingsPage.cpp
