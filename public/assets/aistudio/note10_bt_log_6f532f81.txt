@@ -1,0 +1,41 @@
+Counters: rxPkts=0 rxBytes=0 parsed=0 enabled=true conn=true
+Last raw: - | Last parsed: -
+Native: proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=110007
+---
+Device: samsung SM-N975U | Android 12 (SDK 31)
+[22:15:19.172] Bridge registered
+[22:15:29.332] Requesting BLE permissions...
+[22:15:32.856] Permission result allGranted=true
+[22:15:32.979] Existing MidiManager devices=0
+[22:15:32.986] BLE scan started (LOW_LATENCY)
+[22:15:33.575] SCAN hit: name="FootCtrlPlus" addr=72:12:C9:C4:6E:6D devType=2 bond=false midiUuid=false rssi=-85 uuids=[00001812-0000-1000-8000-00805f9b34fb]
+[22:15:39.655] openBluetoothDevice -> FootCtrlPlus (72:12:C9:C4:6E:6D) devType=2 bond=10 silent=false
+[22:15:39.763] MidiManager.onDeviceAdded: id=4 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[22:15:39.765] openBluetoothDevice OK: id=4 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[22:15:39.767]   portInfo: type=1 num=0 name=""
+[22:15:39.768]   portInfo: type=2 num=0 name=""
+[22:15:39.771] openOutputPort(0) -> OK
+[22:15:39.774] READY connected=FootCtrlPlus id=4 portsOpened=1 | proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=8578
+[22:16:28.706] Existing MidiManager devices=1
+[22:16:28.708]   sysMidi: id=4 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[22:16:28.713] BLE scan started (LOW_LATENCY)
+[22:18:20.147] BLE MIDI input enabled=false
+[22:18:21.279] BLE MIDI input enabled=true
+[22:18:21.840] Existing MidiManager devices=1
+[22:18:21.842]   sysMidi: id=4 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[22:18:21.848] BLE scan started (LOW_LATENCY)
+[22:18:23.883] Disconnected BLE MIDI (clearSaved=true)
+[22:18:23.952] MidiManager.onDeviceRemoved: id=4 openId=-1
+[22:18:25.253] Existing MidiManager devices=0
+[22:18:25.259] BLE scan started (LOW_LATENCY)
+[22:18:25.407] SCAN hit: name="FootCtrlPlus" addr=72:12:C9:C4:6E:6D devType=2 bond=true midiUuid=false rssi=-76 uuids=[00001812-0000-1000-8000-00805f9b34fb]
+[22:18:26.960] openBluetoothDevice -> FootCtrlPlus (72:12:C9:C4:6E:6D) devType=2 bond=12 silent=false
+[22:18:27.016] openBluetoothDevice OK: id=5 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[22:18:27.017]   portInfo: type=1 num=0 name=""
+[22:18:27.018]   portInfo: type=2 num=0 name=""
+[22:18:27.021] openOutputPort(0) -> OK
+[22:18:27.022] READY connected=FootCtrlPlus id=5 portsOpened=1 | proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=92202
+[22:18:27.035] MidiManager.onDeviceAdded: id=5 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[22:19:01.037] Existing MidiManager devices=1
+[22:19:01.039]   sysMidi: id=5 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[22:19:01.044] BLE scan started (LOW_LATENCY)

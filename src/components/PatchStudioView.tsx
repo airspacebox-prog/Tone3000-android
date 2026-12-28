@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.2（優化版）：BLE MIDI 改為純 BLE 掃描 + openBluetoothDevice() 直連並加上完整 Logcat／視窗即時診斷追蹤（含連接埠資訊、原始 HEX 封包、JNI/音訊排程計數與一鍵 Copy Log）；修復 Preset PC / MIDI Mapping CC 文字截斷（完整顯示 PC 0 / CC 21）、新增 Android MIDI Mapping 與生命週期即時自動存檔；並包含 EHX Shimmer (+1 Oct)、方塊「插入」圖示（開關 / 插入 / 切換 / 刪除）、Android SAF 資料夾同步、單聲道方塊 270 × 270 px、Delay/Reverb 標籤 ×2。完整包含 BleMidiBridge.java / PresetStorageBridge.java / AndroidAudioAffinity.h / DelayEngine.h / ReverbEngine.h / NamA2Engine.cpp，已通過全新 clone 零缺檔驗證。'
+                    ? 'Patch v5.2（優化版）：BLE MIDI 升級為純 BLE 直連 BluetoothGatt（TRANSPORT_LE、無需系統配對／不搶佔 HID 鍵盤模式，直接探索標準 03B80E5A / 7772E5DB 並明確開啟 0x2902 CCCD 通知 + 內建 BLE MIDI 1.0 封包解碼器，若裝置未暴露標準 GATT 服務才自動退回 MidiManager），解決 Note 10 / Razer Edge 等 Android 12 裝置已連線卻收不到封包的問題，並保留完整 Service UUID／RX／JNI 即時診斷與一鍵 Copy Log；同時包含 Preset PC / MIDI Mapping CC 顯示與即時自動存檔、EHX Shimmer (+1 Oct)、方塊「插入」圖示、Android SAF 資料夾同步、單聲道方塊 270 × 270 px、Delay/Reverb 標籤 ×2。完整包含 BleMidiBridge.java / PresetStorageBridge.java / AndroidAudioAffinity.h / DelayEngine.h / ReverbEngine.h / NamA2Engine.cpp，已通過全新 clone 零缺檔驗證。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>

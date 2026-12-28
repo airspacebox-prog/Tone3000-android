@@ -63,10 +63,10 @@ index 73f425f..d11a446 100644
  </manifest>
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java b/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java
 new file mode 100644
-index 0000000..31660fd
+index 0000000..8e65ccd
 --- /dev/null
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java
-@@ -0,0 +1,1306 @@
+@@ -0,0 +1,1640 @@
 +package com.TONE3000.TONE3000;
 +
 +import android.Manifest;
@@ -74,7 +74,13 @@ index 0000000..31660fd
 +import android.app.AlertDialog;
 +import android.bluetooth.BluetoothAdapter;
 +import android.bluetooth.BluetoothDevice;
++import android.bluetooth.BluetoothGatt;
++import android.bluetooth.BluetoothGattCallback;
++import android.bluetooth.BluetoothGattCharacteristic;
++import android.bluetooth.BluetoothGattDescriptor;
++import android.bluetooth.BluetoothGattService;
 +import android.bluetooth.BluetoothManager;
++import android.bluetooth.BluetoothProfile;
 +import android.bluetooth.le.BluetoothLeScanner;
 +import android.bluetooth.le.ScanCallback;
 +import android.bluetooth.le.ScanRecord;
@@ -128,12 +134,17 @@ index 0000000..31660fd
 +import java.util.concurrent.atomic.AtomicLong;
 +
 +/**
-+ * Native Android Bluetooth LE MIDI bridge for TONE3000 with full diagnostic logging.
++ * Native Android Bluetooth LE MIDI bridge for TONE3000.
 + *
-+ * Uses pure BLE scanning (BluetoothLeScanner) + direct
-+ * MidiManager.openBluetoothDevice() WITHOUT system pairing (createBond),
-+ * preventing dual-mode pedals like M-VAVE Chocolate Plus from being grabbed
-+ * as an HID Bluetooth keyboard by Android phones.
++ * Connects directly via BluetoothGatt (TRANSPORT_LE, NO createBond) to the
++ * standard BLE MIDI Service (03B80E5A-...) and Data I/O Characteristic
++ * (7772E5DB-...), explicitly enabling CCCD (0x2902) notifications so pedals
++ * like M-VAVE Chocolate Plus work reliably on Android 12+ phones (Samsung
++ * Note 10, Razer Edge, etc.) even when HID 0x1812 is also advertised and
++ * system BluetoothMidiService fails to subscribe.
++ *
++ * Falls back to MidiManager.openBluetoothDevice() only if a device does not
++ * expose the standard BLE MIDI GATT service.
 + */
 +public final class BleMidiBridge {
 +    private static final String TAG = "TONE3000_BLEMIDI";
@@ -142,11 +153,16 @@ index 0000000..31660fd
 +    private static final String KEY_LAST_NAME = "last_device_name";
 +    private static final int REQ_BLE_PERMISSIONS = 42031;
 +    private static final long SCAN_TIMEOUT_MS = 15000L;
++    private static final long CONNECT_TIMEOUT_MS = 12000L;
 +    private static final long DIAG_REFRESH_MS = 500L;
 +    private static final int MAX_LOG_LINES = 140;
 +
 +    private static final UUID MIDI_SERVICE_UUID =
 +            UUID.fromString("03B80E5A-EDE8-4B33-A751-6CE34EC4C700");
++    private static final UUID MIDI_CHAR_UUID =
++            UUID.fromString("7772E5DB-3868-4112-A1A9-F2669D106BF3");
++    private static final UUID CCCD_UUID =
++            UUID.fromString("00002902-0000-1000-8000-00805F9B34FB");
 +
 +    private static WeakReference<Activity> activityRef = new WeakReference<>(null);
 +    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -161,6 +177,7 @@ index 0000000..31660fd
 +    private static BluetoothLeScanner activeScanner = null;
 +    private static ScanCallback activeScanCallback = null;
 +    private static Runnable scanStopRunnable = null;
++    private static Runnable connectTimeoutRunnable = null;
 +    private static Runnable diagRefreshRunnable = null;
 +    private static MidiManager registeredMidiManager = null;
 +    private static MidiManager.DeviceCallback midiDeviceCallback = null;
@@ -174,9 +191,19 @@ index 0000000..31660fd
 +    private static final Map<String, BleEntry> foundDevices = new LinkedHashMap<>();
 +    private static final List<BleEntry> displayedDevices = new ArrayList<>();
 +
++    // Direct GATT state
++    private static BluetoothGatt activeGatt = null;
++    private static BluetoothDevice pendingDevice = null;
++    private static String pendingName = "";
++    private static String pendingAddr = "";
++    private static boolean pendingSilent = false;
++    private static int gattGeneration = 0;
++
++    // Fallback MidiManager state
 +    private static MidiDevice openMidiDevice = null;
 +    private static int openMidiDeviceId = -1;
 +    private static final List<MidiOutputPort> openOutputPorts = new ArrayList<>();
++
 +    private static volatile boolean enabled = true;
 +    private static volatile boolean connected = false;
 +    private static volatile boolean connecting = false;
@@ -191,7 +218,8 @@ index 0000000..31660fd
 +    private static volatile String lastRawHex = "-";
 +    private static volatile String lastParsedMsg = "-";
 +
-+    private static final MidiFramer midiFramer = new MidiFramer();
++    private static final MidiFramer rawMidiFramer = new MidiFramer();
++    private static final BleMidiPacketDecoder blePacketDecoder = new BleMidiPacketDecoder();
 +
 +    private static native void nativeOnMidiMessage(int status, int data1, int data2, int length);
 +    private static native void nativeOnConnectionChanged(boolean connected, String name, String address);
@@ -288,6 +316,7 @@ index 0000000..31660fd
 +            return hasMidiUuid
 +                    || n.contains("midi")
 +                    || n.contains("chocolate")
++                    || n.contains("footctrl")
 +                    || n.contains("m-vave")
 +                    || n.contains("mvave")
 +                    || n.contains("cube")
@@ -312,9 +341,134 @@ index 0000000..31660fd
 +        }
 +    }
 +
++    private static void dispatchParsedMidi(int status, int d1, int d2, int len, String src) {
++        final long seq = parsedMsgCount.incrementAndGet();
++        final String desc = String.format(Locale.US, "st=0x%02X d1=%d d2=%d len=%d", status, d1, d2, len);
++        lastParsedMsg = desc;
++        if (!enabled) {
++            if (seq <= 20) addLog(src + " #" + seq + " DROPPED(disabled): " + desc);
++            return;
++        }
++        if (seq <= 25 || (seq % 20 == 0)) {
++            addLog(src + " #" + seq + " -> JNI: " + desc);
++        }
++        try {
++            nativeOnMidiMessage(status, d1, d2, len);
++        } catch (UnsatisfiedLinkError e) {
++            addLog("ERR nativeOnMidiMessage unlinked: " + e.getMessage());
++        } catch (Throwable t) {
++            addLog("ERR nativeOnMidiMessage: " + t.getMessage());
++        }
++    }
++
 +    /**
-+     * Stateful byte-stream MIDI parser (handles multi-message buffers, running
-+     * status, SysEx skipping, and real-time byte interleaving).
++     * BLE MIDI 1.0 packet decoder for direct BluetoothGatt notifications on 7772E5DB.
++     * Wire format: [Header(10xxxxxx), Timestamp(1xxxxxxx), MIDI status/data..., Timestamp, ...]
++     */
++    private static final class BleMidiPacketDecoder {
++        private int runningStatus = 0;
++        private int data1 = 0;
++        private int needed = 0;
++        private int have = 0;
++        private boolean inSysEx = false;
++
++        synchronized void reset() {
++            runningStatus = 0;
++            data1 = 0;
++            needed = 0;
++            have = 0;
++            inSysEx = false;
++        }
++
++        synchronized void feedPacket(byte[] pkt) {
++            if (pkt == null || pkt.length < 2) return;
++            // Byte 0 is the BLE-MIDI header byte (10xxxxxx).
++            boolean afterTimestamp = false;
++
++            for (int i = 1; i < pkt.length; ++i) {
++                final int b = pkt[i] & 0xFF;
++
++                if (inSysEx) {
++                    if ((b & 0x80) != 0) {
++                        if (b == 0xF7 && (afterTimestamp || i + 1 >= pkt.length || (pkt[i + 1] & 0xFF) != 0xF7)) {
++                            inSysEx = false;
++                            afterTimestamp = false;
++                        } else if (!afterTimestamp) {
++                            // Timestamp byte before 0xF7 or interleaved RT byte.
++                            afterTimestamp = true;
++                        } else if (b < 0xF8) {
++                            // Aborted SysEx and started a new status byte.
++                            inSysEx = false;
++                            handleStatusByte(b);
++                            afterTimestamp = false;
++                        } else {
++                            afterTimestamp = false;
++                        }
++                    } else {
++                        afterTimestamp = false;
++                    }
++                    continue;
++                }
++
++                if ((b & 0x80) != 0) {
++                    if (have == 0 && !afterTimestamp) {
++                        // Between MIDI messages in a BLE-MIDI packet, bit7=1 is a Timestamp byte.
++                        afterTimestamp = true;
++                        continue;
++                    }
++                    // After a timestamp byte (or mid-message real-time/recovery), this is a MIDI status byte.
++                    handleStatusByte(b);
++                    afterTimestamp = false;
++                    continue;
++                }
++
++                // Data byte (0x00..0x7F)
++                afterTimestamp = false;
++                if (runningStatus == 0 || needed == 0) {
++                    continue;
++                }
++                if (needed == 1) {
++                    dispatchParsedMidi(runningStatus, b, 0, 2, "BLE_GATT");
++                    have = 0;
++                } else if (have == 0) {
++                    data1 = b;
++                    have = 1;
++                } else {
++                    dispatchParsedMidi(runningStatus, data1, b, 3, "BLE_GATT");
++                    have = 0;
++                }
++            }
++        }
++
++        private void handleStatusByte(int b) {
++            if (b >= 0xF8) {
++                // System Real-Time leaves running status intact.
++                return;
++            }
++            if (b == 0xF0) {
++                inSysEx = true;
++                runningStatus = 0;
++                needed = 0;
++                have = 0;
++                return;
++            }
++            if (b >= 0xF1) {
++                runningStatus = 0;
++                have = 0;
++                if (b == 0xF1 || b == 0xF3) needed = 1;
++                else if (b == 0xF2) needed = 2;
++                else needed = 0;
++                return;
++            }
++            runningStatus = b;
++            have = 0;
++            final int type = b & 0xF0;
++            needed = (type == 0xC0 || type == 0xD0) ? 1 : 2;
++        }
++    }
++
++    /**
++     * Plain MIDI 1.0 byte-stream framer (used when falling back to Android MidiManager).
 +     */
 +    private static final class MidiFramer {
 +        private int runningStatus = 0;
@@ -337,7 +491,6 @@ index 0000000..31660fd
 +            for (int i = Math.max(0, offset); i < end; ++i) {
 +                final int b = buffer[i] & 0xFF;
 +
-+                // System Real-Time messages can appear anywhere without breaking state.
 +                if (b >= 0xF8) continue;
 +
 +                if (b == 0xF0) {
@@ -354,7 +507,6 @@ index 0000000..31660fd
 +                if (inSysEx) continue;
 +
 +                if ((b & 0x80) != 0) {
-+                    // System Common messages (0xF1..0xF6) clear running status.
 +                    if (b >= 0xF0) {
 +                        runningStatus = 0;
 +                        have = 0;
@@ -373,34 +525,15 @@ index 0000000..31660fd
 +                if (runningStatus == 0 || needed == 0) continue;
 +
 +                if (needed == 1) {
-+                    dispatch(runningStatus, b, 0, 2);
++                    dispatchParsedMidi(runningStatus, b, 0, 2, "MIDI_MGR");
++                    have = 0;
 +                } else if (have == 0) {
 +                    data1 = b;
 +                    have = 1;
 +                } else {
-+                    dispatch(runningStatus, data1, b, 3);
++                    dispatchParsedMidi(runningStatus, data1, b, 3, "MIDI_MGR");
 +                    have = 0;
 +                }
-+            }
-+        }
-+
-+        private void dispatch(int status, int d1, int d2, int len) {
-+            final long seq = parsedMsgCount.incrementAndGet();
-+            final String desc = String.format(Locale.US, "st=0x%02X d1=%d d2=%d len=%d", status, d1, d2, len);
-+            lastParsedMsg = desc;
-+            if (!enabled) {
-+                if (seq <= 20) addLog("FRAMER #" + seq + " DROPPED(disabled): " + desc);
-+                return;
-+            }
-+            if (seq <= 25 || (seq % 20 == 0)) {
-+                addLog("FRAMER #" + seq + " -> JNI: " + desc);
-+            }
-+            try {
-+                nativeOnMidiMessage(status, d1, d2, len);
-+            } catch (UnsatisfiedLinkError e) {
-+                addLog("ERR nativeOnMidiMessage unlinked: " + e.getMessage());
-+            } catch (Throwable t) {
-+                addLog("ERR nativeOnMidiMessage: " + t.getMessage());
 +            }
 +        }
 +    }
@@ -408,7 +541,7 @@ index 0000000..31660fd
 +    public static void register(Activity activity) {
 +        activityRef = new WeakReference<>(activity);
 +        ensureMidiDeviceCallback(activity);
-+        addLog("Bridge registered");
++        addLog("Bridge registered (Direct BLE GATT + MidiManager fallback)");
 +    }
 +
 +    public static void onResume(Activity activity) {
@@ -431,6 +564,7 @@ index 0000000..31660fd
 +
 +    public static void onDestroy(Activity activity) {
 +        stopScan();
++        cancelConnectTimeout();
 +        stopDiagRefresh();
 +        dismissDialog();
 +        if (activity != null && activity.isFinishing()) {
@@ -449,9 +583,8 @@ index 0000000..31660fd
 +        try {
 +            PackageManager pm = act.getPackageManager();
 +            boolean hasBle = pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE);
-+            MidiManager mm = (MidiManager) act.getSystemService(Context.MIDI_SERVICE);
 +            BluetoothManager bm = (BluetoothManager) act.getSystemService(Context.BLUETOOTH_SERVICE);
-+            return hasBle && mm != null && bm != null && bm.getAdapter() != null;
++            return hasBle && bm != null && bm.getAdapter() != null;
 +        } catch (Throwable t) {
 +            return false;
 +        }
@@ -537,18 +670,10 @@ index 0000000..31660fd
 +            if (mm == null) return;
 +            MidiManager.DeviceCallback cb = new MidiManager.DeviceCallback() {
 +                @Override
-+                public void onDeviceAdded(MidiDeviceInfo device) {
-+                    if (device == null) return;
-+                    addLog("MidiManager.onDeviceAdded: " + describeDeviceInfo(device));
-+                }
-+
-+                @Override
 +                public void onDeviceRemoved(MidiDeviceInfo device) {
 +                    if (device == null) return;
-+                    addLog("MidiManager.onDeviceRemoved: id=" + device.getId()
-+                            + " openId=" + openMidiDeviceId);
-+                    if (connected && openMidiDeviceId >= 0 && device.getId() == openMidiDeviceId) {
-+                        addLog("Active BLE MIDI device disconnected: " + connectedName);
++                    if (openMidiDevice != null && openMidiDeviceId >= 0 && device.getId() == openMidiDeviceId) {
++                        addLog("Fallback MidiDevice removed: id=" + device.getId());
 +                        disconnectInternal(false);
 +                        refreshListUi();
 +                    }
@@ -557,9 +682,7 @@ index 0000000..31660fd
 +            mm.registerDeviceCallback(cb, mainHandler);
 +            registeredMidiManager = mm;
 +            midiDeviceCallback = cb;
-+        } catch (Throwable t) {
-+            addLog("WARN DeviceCallback failed: " + t.getMessage());
-+        }
++        } catch (Throwable ignored) {}
 +    }
 +
 +    private static void unregisterMidiDeviceCallback() {
@@ -578,17 +701,12 @@ index 0000000..31660fd
 +        sb.append("id=").append(info.getId())
 +          .append(" type=").append(info.getType())
 +          .append(" inPorts=").append(info.getInputPortCount())
-+          .append(" outPorts=").append(info.getOutputPortCount())
-+          .append(" priv=").append(info.isPrivate());
++          .append(" outPorts=").append(info.getOutputPortCount());
 +        try {
 +            Bundle props = info.getProperties();
 +            if (props != null) {
 +                Object name = props.get(MidiDeviceInfo.PROPERTY_NAME);
-+                Object mfg = props.get(MidiDeviceInfo.PROPERTY_MANUFACTURER);
-+                Object prod = props.get(MidiDeviceInfo.PROPERTY_PRODUCT);
 +                if (name != null) sb.append(" name=").append(name);
-+                if (mfg != null) sb.append(" mfg=").append(mfg);
-+                if (prod != null) sb.append(" prod=").append(prod);
 +            }
 +        } catch (Throwable ignored) {}
 +        return sb.toString();
@@ -635,8 +753,8 @@ index 0000000..31660fd
 +            BluetoothDevice device = adapter.getRemoteDevice(lastAddr);
 +            if (device == null) return;
 +            String savedName = prefs.getString(KEY_LAST_NAME, "");
-+            addLog("Silent reconnect to " + savedName + " (" + lastAddr + ")");
-+            openMidiDeviceInternal(act, device, savedName, lastAddr, /*silent=*/true);
++            addLog("Silent GATT reconnect to " + savedName + " (" + lastAddr + ")");
++            connectViaGattInternal(act, device, savedName, lastAddr, /*silent=*/true);
 +        } catch (Throwable t) {
 +            addLog("Silent reconnect skipped: " + t.getMessage());
 +        }
@@ -700,7 +818,7 @@ index 0000000..31660fd
 +        status.setPadding(0, 0, 0, dp(act, 6));
 +        status.setText(connected
 +                ? ("Connected: " + connectedName + " — press a pedal to inspect RX counters/logs below.")
-+                : "Scanning for BLE MIDI pedals (direct BLE, no system pairing needed)...");
++                : "Scanning for BLE MIDI pedals (Direct GATT BLE MIDI, no pairing needed)...");
 +        root.addView(status);
 +        statusLabel = status;
 +
@@ -744,6 +862,7 @@ index 0000000..31660fd
 +                    StringBuilder sub = new StringBuilder(entry.address);
 +                    if (isThisConnected) sub.append("  ·  Connected (tap to disconnect)");
 +                    else if (entry.hasMidiUuid) sub.append("  ·  BLE MIDI");
++                    else if (entry.looksLikeMidiPedal()) sub.append("  ·  MIDI Pedal");
 +                    else if (entry.bonded) sub.append("  ·  Paired");
 +                    else sub.append("  ·  BLE");
 +                    if (entry.rssi > -200) sub.append("  ·  ").append(entry.rssi).append(" dBm");
@@ -761,7 +880,6 @@ index 0000000..31660fd
 +                ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 140));
 +        root.addView(listView, lp);
 +
-+        // Diagnostics header + Copy Log button
 +        LinearLayout diagHeader = new LinearLayout(act);
 +        diagHeader.setOrientation(LinearLayout.HORIZONTAL);
 +        diagHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -826,9 +944,9 @@ index 0000000..31660fd
 +            }
 +            stopScan();
 +            if (statusLabel != null) {
-+                statusLabel.setText("Connecting directly to " + entry.displayTitle() + "...");
++                statusLabel.setText("Connecting via BLE GATT to " + entry.displayTitle() + "...");
 +            }
-+            openMidiDeviceInternal(act, entry.device, entry.displayTitle(), entry.address, /*silent=*/false);
++            connectViaGattInternal(act, entry.device, entry.displayTitle(), entry.address, /*silent=*/false);
 +        });
 +
 +        AlertDialog.Builder builder = new AlertDialog.Builder(
@@ -942,21 +1060,6 @@ index 0000000..31660fd
 +            if (statusLabel != null) statusLabel.setText("BLE scanner unavailable.");
 +            return;
 +        }
-+
-+        // Also log whatever MidiManager already sees in the system right now.
-+        try {
-+            MidiManager mm = (MidiManager) act.getSystemService(Context.MIDI_SERVICE);
-+            if (mm != null) {
-+                @SuppressWarnings("deprecation")
-+                MidiDeviceInfo[] existing = mm.getDevices();
-+                addLog("Existing MidiManager devices=" + (existing != null ? existing.length : 0));
-+                if (existing != null) {
-+                    for (MidiDeviceInfo mi : existing) {
-+                        addLog("  sysMidi: " + describeDeviceInfo(mi));
-+                    }
-+                }
-+            }
-+        } catch (Throwable ignored) {}
 +
 +        ScanCallback cb = new ScanCallback() {
 +            @Override
@@ -1125,6 +1228,13 @@ index 0000000..31660fd
 +        }
 +    }
 +
++    private static void cancelConnectTimeout() {
++        if (connectTimeoutRunnable != null) {
++            mainHandler.removeCallbacks(connectTimeoutRunnable);
++            connectTimeoutRunnable = null;
++        }
++    }
++
 +    private static void dismissDialog() {
 +        stopDiagRefresh();
 +        if (pickerDialog != null) {
@@ -1140,17 +1250,10 @@ index 0000000..31660fd
 +        }
 +    }
 +
-+    private static void openMidiDeviceInternal(Activity act, BluetoothDevice device,
++    private static void connectViaGattInternal(Activity act, BluetoothDevice device,
 +                                               String fallbackName, String fallbackAddr, boolean silent) {
 +        if (act == null || device == null) return;
-+        MidiManager mm = (MidiManager) act.getSystemService(Context.MIDI_SERVICE);
-+        if (mm == null) {
-+            connecting = false;
-+            addLog("ERR MidiManager is null");
-+            if (!silent) Toast.makeText(act, "Android MIDI service unavailable.", Toast.LENGTH_LONG).show();
-+            return;
-+        }
-+        ensureMidiDeviceCallback(act);
++        disconnectInternal(false);
 +
 +        final String targetAddr = (fallbackAddr != null && !fallbackAddr.isEmpty())
 +                ? fallbackAddr
@@ -1159,58 +1262,273 @@ index 0000000..31660fd
 +                ? fallbackName
 +                : (!safeDeviceName(device).isEmpty() ? safeDeviceName(device) : targetAddr);
 +
-+        addLog("openBluetoothDevice -> " + targetName + " (" + targetAddr
++        final int gen = ++gattGeneration;
++        pendingDevice = device;
++        pendingName = targetName;
++        pendingAddr = targetAddr;
++        pendingSilent = silent;
++        connecting = true;
++        blePacketDecoder.reset();
++        rawMidiFramer.reset();
++
++        addLog("GATT connect -> " + targetName + " (" + targetAddr
 +                + ") devType=" + safeDeviceType(device)
 +                + " bond=" + safeBondState(device)
 +                + " silent=" + silent);
 +
-+        connecting = true;
++        cancelConnectTimeout();
++        connectTimeoutRunnable = () -> {
++            if (gen == gattGeneration && connecting) {
++                connecting = false;
++                addLog("GATT connect timeout for " + targetName);
++                closeActiveGatt();
++                if (!silent && statusLabel != null) {
++                    statusLabel.setText("Connection timed out for " + targetName + ". Tap Rescan or retry.");
++                }
++            }
++        };
++        mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS);
++
++        BluetoothGattCallback gattCb = new BluetoothGattCallback() {
++            @Override
++            public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
++                mainHandler.post(() -> {
++                    if (gen != gattGeneration || gatt != activeGatt) {
++                        try { gatt.close(); } catch (Throwable ignored) {}
++                        return;
++                    }
++                    addLog("GATT onConnectionStateChange status=" + status + " newState=" + newState);
++                    if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
++                        try {
++                            gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
++                        } catch (Throwable ignored) {}
++                        try {
++                            boolean disc = gatt.discoverServices();
++                            addLog("GATT discoverServices() -> " + disc);
++                            if (!disc) {
++                                fallbackToMidiManager(act, gen, gatt, "discoverServices failed");
++                            }
++                        } catch (SecurityException se) {
++                            addLog("ERR discoverServices security: " + se.getMessage());
++                            finishConnectError(act, silent, "Bluetooth connect permission denied.");
++                        }
++                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
++                        cancelConnectTimeout();
++                        connecting = false;
++                        final boolean wasConn = connected;
++                        closeActiveGatt();
++                        if (wasConn) {
++                            connected = false;
++                            connectedName = "";
++                            connectedAddress = "";
++                            notifyConnectionChanged();
++                            refreshListUi();
++                        }
++                        if (!silent && statusLabel != null) {
++                            statusLabel.setText(wasConn
++                                    ? "Disconnected from " + targetName + "."
++                                    : "GATT connect failed (status " + status + "). Tap device to retry.");
++                        }
++                    }
++                });
++            }
++
++            @Override
++            public void onServicesDiscovered(BluetoothGatt gatt, int status) {
++                mainHandler.post(() -> {
++                    if (gen != gattGeneration || gatt != activeGatt) return;
++                    addLog("GATT onServicesDiscovered status=" + status);
++                    if (status != BluetoothGatt.GATT_SUCCESS) {
++                        fallbackToMidiManager(act, gen, gatt, "onServicesDiscovered status=" + status);
++                        return;
++                    }
++
++                    BluetoothGattService midiSvc = null;
++                    BluetoothGattCharacteristic midiChar = null;
++                    List<BluetoothGattService> services = gatt.getServices();
++                    addLog("GATT services count=" + (services != null ? services.size() : 0));
++                    if (services != null) {
++                        for (BluetoothGattService svc : services) {
++                            if (svc == null) continue;
++                            StringBuilder charsDesc = new StringBuilder();
++                            for (BluetoothGattCharacteristic ch : svc.getCharacteristics()) {
++                                if (ch == null) continue;
++                                if (charsDesc.length() > 0) charsDesc.append(", ");
++                                charsDesc.append(ch.getUuid().toString())
++                                         .append("(p=").append(ch.getProperties()).append(')');
++                                if (MIDI_SERVICE_UUID.equals(svc.getUuid())
++                                        && MIDI_CHAR_UUID.equals(ch.getUuid())) {
++                                    midiSvc = svc;
++                                    midiChar = ch;
++                                }
++                            }
++                            addLog("  svc=" + svc.getUuid() + " chars=[" + charsDesc + "]");
++                        }
++                    }
++
++                    if (midiSvc == null || midiChar == null) {
++                        fallbackToMidiManager(act, gen, gatt, "BLE MIDI service 03B80E5A not exposed");
++                        return;
++                    }
++
++                    boolean notifOk = false;
++                    try {
++                        notifOk = gatt.setCharacteristicNotification(midiChar, true);
++                    } catch (SecurityException se) {
++                        addLog("ERR setCharacteristicNotification security: " + se.getMessage());
++                    }
++                    addLog("setCharacteristicNotification(7772E5DB, true) -> " + notifOk);
++
++                    BluetoothGattDescriptor cccd = midiChar.getDescriptor(CCCD_UUID);
++                    if (cccd == null) {
++                        addLog("WARN CCCD 0x2902 not found on 7772E5DB; marking connected=" + notifOk);
++                        if (notifOk) {
++                            markConnected(act, targetName, targetAddr, "GATT(no-CCCD)", silent);
++                        } else {
++                            fallbackToMidiManager(act, gen, gatt, "No CCCD & notification false");
++                        }
++                        return;
++                    }
++
++                    final int charProps = midiChar.getProperties();
++                    final boolean useIndicate = (charProps & BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
++                            && (charProps & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
++                    final byte[] cccdVal = useIndicate
++                            ? BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
++                            : BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
++                    boolean writeStarted = writeCccdEnable(gatt, cccd, cccdVal);
++                    addLog("writeDescriptor(CCCD, " + (useIndicate ? "INDICATE" : "NOTIFY") + ") -> " + writeStarted);
++                    if (!writeStarted) {
++                        fallbackToMidiManager(act, gen, gatt, "writeDescriptor returned false");
++                    }
++                });
++            }
++
++            @Override
++            public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
++                mainHandler.post(() -> {
++                    if (gen != gattGeneration || gatt != activeGatt) return;
++                    addLog("GATT onDescriptorWrite uuid="
++                            + (descriptor != null ? descriptor.getUuid() : "null")
++                            + " status=" + status);
++                    if (status == BluetoothGatt.GATT_SUCCESS) {
++                        markConnected(act, targetName, targetAddr, "GATT", silent);
++                    } else {
++                        fallbackToMidiManager(act, gen, gatt, "CCCD write status=" + status);
++                    }
++                });
++            }
++
++            @Override
++            @SuppressWarnings("deprecation")
++            public void onCharacteristicChanged(BluetoothGatt gatt, BluetoothGattCharacteristic ch) {
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return;
++                if (gen != gattGeneration || gatt != activeGatt || ch == null) return;
++                handleGattMidiBytes(ch.getValue());
++            }
++
++            @Override
++            public void onCharacteristicChanged(BluetoothGatt gatt,
++                                                BluetoothGattCharacteristic ch,
++                                                byte[] value) {
++                if (gen != gattGeneration || gatt != activeGatt || ch == null) return;
++                handleGattMidiBytes(value);
++            }
++        };
++
 +        try {
-+            // Pure BLE MIDI direct connection via Android MidiManager (never calls createBond).
++            BluetoothGatt gatt = device.connectGatt(act, false, gattCb, BluetoothDevice.TRANSPORT_LE);
++            if (gatt == null) {
++                addLog("ERR device.connectGatt returned NULL");
++                fallbackToMidiManager(act, gen, null, "connectGatt returned null");
++                return;
++            }
++            activeGatt = gatt;
++        } catch (SecurityException se) {
++            cancelConnectTimeout();
++            connecting = false;
++            addLog("ERR connectGatt security: " + se.getMessage());
++            finishConnectError(act, silent, "Bluetooth connect permission denied.");
++        } catch (Throwable t) {
++            cancelConnectTimeout();
++            addLog("ERR connectGatt: " + t.getMessage());
++            fallbackToMidiManager(act, gen, null, "connectGatt threw " + t.getMessage());
++        }
++    }
++
++    @SuppressWarnings("deprecation")
++    private static boolean writeCccdEnable(BluetoothGatt gatt, BluetoothGattDescriptor cccd, byte[] value) {
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                return gatt.writeDescriptor(cccd, value)
++                        == android.bluetooth.BluetoothStatusCodes.SUCCESS;
++            }
++            cccd.setValue(value);
++            return gatt.writeDescriptor(cccd);
++        } catch (SecurityException se) {
++            addLog("ERR writeCccdEnable security: " + se.getMessage());
++            return false;
++        } catch (Throwable t) {
++            addLog("ERR writeCccdEnable: " + t.getMessage());
++            return false;
++        }
++    }
++
++    private static void handleGattMidiBytes(byte[] bytes) {
++        if (bytes == null || bytes.length == 0) return;
++        final long pkt = rxPacketCount.incrementAndGet();
++        rxByteCount.addAndGet(bytes.length);
++        final String hex = bytesToHex(bytes, 0, bytes.length);
++        lastRawHex = hex;
++        if (pkt <= 30 || (pkt % 20 == 0)) {
++            addLog("GATT RX #" + pkt + " len=" + bytes.length + " hex=" + hex);
++        }
++        blePacketDecoder.feedPacket(bytes);
++    }
++
++    private static void fallbackToMidiManager(Activity act, int gen, BluetoothGatt oldGatt, String reason) {
++        if (gen != gattGeneration) return;
++        addLog("GATT fallback -> MidiManager (" + reason + ")");
++        if (oldGatt == activeGatt) {
++            closeActiveGatt();
++        } else if (oldGatt != null) {
++            try { oldGatt.disconnect(); } catch (Throwable ignored) {}
++            try { oldGatt.close(); } catch (Throwable ignored) {}
++        }
++        if (pendingDevice != null) {
++            openViaMidiManagerInternal(act, pendingDevice, pendingName, pendingAddr, pendingSilent);
++        } else {
++            cancelConnectTimeout();
++            connecting = false;
++        }
++    }
++
++    private static void openViaMidiManagerInternal(Activity act, BluetoothDevice device,
++                                                   String targetName, String targetAddr, boolean silent) {
++        MidiManager mm = (MidiManager) act.getSystemService(Context.MIDI_SERVICE);
++        if (mm == null) {
++            cancelConnectTimeout();
++            connecting = false;
++            finishConnectError(act, silent, "Android MIDI service unavailable.");
++            return;
++        }
++        ensureMidiDeviceCallback(act);
++        try {
 +            mm.openBluetoothDevice(device, midiDevice -> {
++                cancelConnectTimeout();
 +                connecting = false;
 +                if (midiDevice == null) {
-+                    addLog("ERR openBluetoothDevice returned NULL for " + targetAddr);
-+                    if (!silent) {
-+                        if (statusLabel != null) {
-+                            statusLabel.setText("Failed to open MIDI on " + targetName
-+                                    + ". Confirm it is in BLE MIDI mode.");
-+                        }
-+                        Toast.makeText(
-+                                act,
-+                                "Could not open BLE MIDI on " + targetName
-+                                        + ". Make sure the pedal is in BLE MIDI mode.",
-+                                Toast.LENGTH_LONG).show();
-+                    }
++                    addLog("ERR fallback openBluetoothDevice returned NULL for " + targetAddr);
++                    finishConnectError(act, silent, "Could not open BLE MIDI on " + targetName + ".");
 +                    return;
 +                }
 +
-+                disconnectInternal(false);
-+                midiFramer.reset();
-+
 +                MidiDeviceInfo info = midiDevice.getInfo();
-+                addLog("openBluetoothDevice OK: " + describeDeviceInfo(info));
-+                if (info != null) {
-+                    MidiDeviceInfo.PortInfo[] ports = info.getPorts();
-+                    if (ports != null) {
-+                        for (MidiDeviceInfo.PortInfo pi : ports) {
-+                            addLog("  portInfo: type=" + pi.getType()
-+                                    + " num=" + pi.getPortNumber()
-+                                    + " name=\"" + pi.getName() + "\"");
-+                        }
-+                    }
-+                }
-+
++                addLog("Fallback openBluetoothDevice OK: " + describeDeviceInfo(info));
 +                int portCount = info != null ? info.getOutputPortCount() : 0;
 +                if (portCount <= 0) {
-+                    addLog("ERR Device has 0 output ports: " + targetAddr);
 +                    try { midiDevice.close(); } catch (Throwable ignored) {}
-+                    if (!silent) {
-+                        if (statusLabel != null) {
-+                            statusLabel.setText(targetName + " has no MIDI output port.");
-+                        }
-+                        Toast.makeText(act, targetName + " has no MIDI output port.", Toast.LENGTH_LONG).show();
-+                    }
++                    finishConnectError(act, silent, targetName + " has no MIDI output port.");
 +                    return;
 +                }
 +
@@ -1219,86 +1537,100 @@ index 0000000..31660fd
 +                    final int portIndex = i;
 +                    try {
 +                        MidiOutputPort port = midiDevice.openOutputPort(portIndex);
-+                        addLog("openOutputPort(" + portIndex + ") -> " + (port != null ? "OK" : "NULL"));
 +                        if (port != null) {
 +                            port.connect(new MidiReceiver() {
 +                                @Override
 +                                public void onSend(byte[] msg, int offset, int count, long timestamp) {
 +                                    final long pkt = rxPacketCount.incrementAndGet();
-+                                    if (count > 0) {
-+                                        rxByteCount.addAndGet(count);
-+                                    }
++                                    if (count > 0) rxByteCount.addAndGet(count);
 +                                    final String hex = bytesToHex(msg, offset, count);
 +                                    lastRawHex = hex;
 +                                    if (pkt <= 30 || (pkt % 20 == 0)) {
-+                                        addLog("RX #" + pkt + " port=" + portIndex
-+                                                + " off=" + offset + " len=" + count
-+                                                + " ts=" + timestamp + " hex=" + hex);
++                                        addLog("MGR RX #" + pkt + " port=" + portIndex
++                                                + " len=" + count + " hex=" + hex);
 +                                    }
-+                                    midiFramer.feed(msg, offset, count);
++                                    rawMidiFramer.feed(msg, offset, count);
 +                                }
 +                            });
 +                            openOutputPorts.add(port);
 +                            opened++;
 +                        }
 +                    } catch (Throwable t) {
-+                        addLog("ERR openOutputPort(" + portIndex + "): " + t.getMessage());
++                        addLog("ERR fallback openOutputPort(" + portIndex + "): " + t.getMessage());
 +                    }
 +                }
 +
 +                if (opened == 0) {
-+                    addLog("ERR Failed to open any output port on " + targetName);
 +                    try { midiDevice.close(); } catch (Throwable ignored) {}
-+                    if (!silent && statusLabel != null) {
-+                        statusLabel.setText("Could not open MIDI port on " + targetName + ".");
-+                    }
++                    finishConnectError(act, silent, "Could not open MIDI port on " + targetName + ".");
 +                    return;
 +                }
 +
 +                openMidiDevice = midiDevice;
 +                openMidiDeviceId = info != null ? info.getId() : -1;
-+                connected = true;
-+                enabled = true;
-+                connectedName = targetName;
-+                connectedAddress = targetAddr != null ? targetAddr : "";
-+
-+                try {
-+                    act.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-+                            .edit()
-+                            .putString(KEY_LAST_ADDR, connectedAddress)
-+                            .putString(KEY_LAST_NAME, connectedName)
-+                            .apply();
-+                } catch (Throwable ignored) {}
-+
-+                addLog("READY connected=" + connectedName + " id=" + openMidiDeviceId
-+                        + " portsOpened=" + opened + " | " + queryNativeDiag());
-+                notifyConnectionChanged();
-+                refreshListUi();
-+                refreshDiagUi();
-+                if (!silent) {
-+                    if (statusLabel != null) {
-+                        statusLabel.setText("Connected: " + connectedName
-+                                + " — step on a pedal to check RX counters/logs below, or tap Close.");
-+                    }
-+                    Toast.makeText(act, "BLE MIDI connected: " + connectedName, Toast.LENGTH_SHORT).show();
-+                }
++                markConnected(act, targetName, targetAddr, "MidiManager", silent);
 +            }, mainHandler);
-+        } catch (SecurityException se) {
-+            connecting = false;
-+            addLog("ERR openBluetoothDevice security: " + se.getMessage());
-+            if (!silent && statusLabel != null) {
-+                statusLabel.setText("Bluetooth connect permission denied.");
-+            }
 +        } catch (Throwable t) {
++            cancelConnectTimeout();
 +            connecting = false;
-+            addLog("ERR openBluetoothDevice: " + t.getMessage());
-+            if (!silent && statusLabel != null) {
-+                statusLabel.setText("Error connecting to " + targetName + ".");
++            addLog("ERR fallback openBluetoothDevice: " + t.getMessage());
++            finishConnectError(act, silent, "Error connecting to " + targetName + ".");
++        }
++    }
++
++    private static void markConnected(Activity act, String targetName, String targetAddr,
++                                      String mode, boolean silent) {
++        cancelConnectTimeout();
++        connecting = false;
++        connected = true;
++        enabled = true;
++        connectedName = targetName;
++        connectedAddress = targetAddr != null ? targetAddr : "";
++
++        try {
++            act.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++                    .edit()
++                    .putString(KEY_LAST_ADDR, connectedAddress)
++                    .putString(KEY_LAST_NAME, connectedName)
++                    .apply();
++        } catch (Throwable ignored) {}
++
++        addLog("READY [" + mode + "] connected=" + connectedName + " | " + queryNativeDiag());
++        notifyConnectionChanged();
++        refreshListUi();
++        refreshDiagUi();
++        if (!silent) {
++            if (statusLabel != null) {
++                statusLabel.setText("Connected (" + mode + "): " + connectedName
++                        + " — step on a pedal to check RX counters below, or tap Close.");
 +            }
++            Toast.makeText(act, "BLE MIDI connected: " + connectedName, Toast.LENGTH_SHORT).show();
++        }
++    }
++
++    private static void finishConnectError(Activity act, boolean silent, String msg) {
++        if (!silent) {
++            if (statusLabel != null) statusLabel.setText(msg);
++            Toast.makeText(act, msg, Toast.LENGTH_LONG).show();
++        }
++    }
++
++    private static void closeActiveGatt() {
++        BluetoothGatt g = activeGatt;
++        activeGatt = null;
++        if (g != null) {
++            try { g.disconnect(); } catch (Throwable ignored) {}
++            try { g.close(); } catch (Throwable ignored) {}
 +        }
 +    }
 +
 +    private static void disconnectInternal(boolean clearSaved) {
++        gattGeneration++;
++        cancelConnectTimeout();
++        connecting = false;
++        pendingDevice = null;
++        closeActiveGatt();
++
 +        for (MidiOutputPort port : openOutputPorts) {
 +            try { port.close(); } catch (Throwable ignored) {}
 +        }
@@ -1308,7 +1640,9 @@ index 0000000..31660fd
 +            openMidiDevice = null;
 +        }
 +        openMidiDeviceId = -1;
-+        midiFramer.reset();
++        blePacketDecoder.reset();
++        rawMidiFramer.reset();
++
 +        final boolean wasConnected = connected;
 +        connected = false;
 +        connectedName = "";
