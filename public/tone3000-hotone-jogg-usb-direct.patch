@@ -63,10 +63,10 @@ index 73f425f..d11a446 100644
  </manifest>
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java b/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java
 new file mode 100644
-index 0000000..c92c240
+index 0000000..890a213
 --- /dev/null
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java
-@@ -0,0 +1,1105 @@
+@@ -0,0 +1,977 @@
 +package com.TONE3000.TONE3000;
 +
 +import android.Manifest;
@@ -80,10 +80,8 @@ index 0000000..c92c240
 +import android.bluetooth.le.ScanRecord;
 +import android.bluetooth.le.ScanResult;
 +import android.bluetooth.le.ScanSettings;
-+import android.content.BroadcastReceiver;
 +import android.content.Context;
 +import android.content.Intent;
-+import android.content.IntentFilter;
 +import android.content.SharedPreferences;
 +import android.content.pm.PackageManager;
 +import android.graphics.Color;
@@ -121,11 +119,13 @@ index 0000000..c92c240
 +/**
 + * Native Android Bluetooth LE MIDI bridge for TONE3000.
 + *
-+ * Uses Android's built-in BluetoothLeScanner + Bluetooth bonding +
-+ * MidiManager.openBluetoothDevice() with zero extra Gradle dependencies.
-+ * Forwards parsed MIDI channel messages (CC / Note / Program Change / etc.)
-+ * straight into the native MidiMapper via JNI, working across both Oboe and
-+ * USB Direct audio paths.
++ * Uses pure BLE scanning (BluetoothLeScanner) + direct
++ * MidiManager.openBluetoothDevice() WITHOUT system pairing (createBond),
++ * preventing dual-mode pedals like M-VAVE Chocolate Plus from being grabbed
++ * as an HID Bluetooth keyboard by Android phones.
++ *
++ * Also tracks real disconnect events via MidiManager.DeviceCallback and
++ * exposes nativeSavePluginState() for lifecycle autosaving.
 + */
 +public final class BleMidiBridge {
 +    private static final String TAG = "TONE3000_BLEMIDI";
@@ -134,8 +134,6 @@ index 0000000..c92c240
 +    private static final String KEY_LAST_NAME = "last_device_name";
 +    private static final int REQ_BLE_PERMISSIONS = 42031;
 +    private static final long SCAN_TIMEOUT_MS = 15000L;
-+    private static final long BOND_TIMEOUT_MS = 25000L;
-+    private static final long POST_BOND_SETTLE_MS = 350L;
 +
 +    private static final UUID MIDI_SERVICE_UUID =
 +            UUID.fromString("03B80E5A-EDE8-4B33-A751-6CE34EC4C700");
@@ -147,8 +145,6 @@ index 0000000..c92c240
 +    private static BluetoothLeScanner activeScanner = null;
 +    private static ScanCallback activeScanCallback = null;
 +    private static Runnable scanStopRunnable = null;
-+    private static BroadcastReceiver bondReceiver = null;
-+    private static Runnable bondTimeoutRunnable = null;
 +    private static MidiManager registeredMidiManager = null;
 +    private static MidiManager.DeviceCallback midiDeviceCallback = null;
 +
@@ -213,12 +209,10 @@ index 0000000..c92c240
 +
 +        int sortRank() {
 +            if (connected && address.equals(connectedAddress)) return 0;
-+            if (hasMidiUuid && bonded) return 1;
-+            if (hasMidiUuid) return 2;
-+            if (looksLikeMidiPedal() && bonded) return 3;
-+            if (looksLikeMidiPedal()) return 4;
-+            if (bonded) return 5;
-+            return 6;
++            if (hasMidiUuid) return 1;
++            if (looksLikeMidiPedal()) return 2;
++            if (bonded) return 3;
++            return 4;
 +        }
 +
 +        String displayTitle() {
@@ -336,7 +330,6 @@ index 0000000..c92c240
 +
 +    public static void onDestroy(Activity activity) {
 +        stopScan();
-+        cancelPendingBond(activity);
 +        dismissDialog();
 +        if (activity != null && activity.isFinishing()) {
 +            unregisterMidiDeviceCallback();
@@ -506,10 +499,9 @@ index 0000000..c92c240
 +            if (adapter == null || !adapter.isEnabled()) return;
 +            BluetoothDevice device = adapter.getRemoteDevice(lastAddr);
 +            if (device == null) return;
-+            // Only silently auto-reconnect already-bonded pedals so no system dialog pops up unexpectedly.
-+            if (safeBondState(device) != BluetoothDevice.BOND_BONDED) return;
 +            String savedName = prefs.getString(KEY_LAST_NAME, "");
-+            connectToDevice(act, device, savedName, /*silent=*/true);
++            // Pure BLE direct reconnect (no system bond required).
++            openMidiDeviceInternal(act, device, savedName, lastAddr, /*silent=*/true);
 +        } catch (Throwable t) {
 +            Log.d(TAG, "Silent BLE MIDI reconnect skipped: " + t.getMessage());
 +        }
@@ -546,7 +538,7 @@ index 0000000..c92c240
 +            displayedDevices.clear();
 +        }
 +
-+        // Seed list with already-paired devices so bonded pedals appear immediately.
++        // Seed with any already-known devices (BLE MIDI scan results will rank above them).
 +        try {
 +            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
 +            if (bonded != null) {
@@ -574,7 +566,7 @@ index 0000000..c92c240
 +        status.setPadding(0, 0, 0, dp(act, 8));
 +        status.setText(connected
 +                ? ("Connected: " + connectedName + " — tap a device to switch or tap it again to disconnect.")
-+                : "Scanning for BLE MIDI pedals (unpaired devices will pair automatically)...");
++                : "Scanning for BLE MIDI pedals (direct BLE connection, no system pairing needed)...");
 +        root.addView(status);
 +        statusLabel = status;
 +
@@ -617,10 +609,9 @@ index 0000000..c92c240
 +
 +                    StringBuilder sub = new StringBuilder(entry.address);
 +                    if (isThisConnected) sub.append("  ·  Connected (tap to disconnect)");
-+                    else if (entry.hasMidiUuid && entry.bonded) sub.append("  ·  BLE MIDI · Paired");
-+                    else if (entry.hasMidiUuid) sub.append("  ·  BLE MIDI · Pair & connect");
++                    else if (entry.hasMidiUuid) sub.append("  ·  BLE MIDI");
 +                    else if (entry.bonded) sub.append("  ·  Paired");
-+                    else sub.append("  ·  Pair & connect");
++                    else sub.append("  ·  BLE");
 +                    if (entry.rssi > -200) sub.append("  ·  ").append(entry.rssi).append(" dBm");
 +                    subtitle.setText(sub.toString());
 +                    subtitle.setTextColor(isThisConnected
@@ -651,17 +642,17 @@ index 0000000..c92c240
 +                return;
 +            }
 +            stopScan();
-+            connectToDevice(act, entry.device, entry.displayTitle(), /*silent=*/false);
++            if (statusLabel != null) {
++                statusLabel.setText("Connecting directly to " + entry.displayTitle() + "...");
++            }
++            openMidiDeviceInternal(act, entry.device, entry.displayTitle(), entry.address, /*silent=*/false);
 +        });
 +
 +        AlertDialog.Builder builder = new AlertDialog.Builder(
 +                act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
 +                .setTitle("Bluetooth MIDI")
 +                .setView(root)
-+                .setPositiveButton("Close", (d, w) -> {
-+                    stopScan();
-+                    cancelPendingBond(act);
-+                })
++                .setPositiveButton("Close", (d, w) -> stopScan())
 +                .setNeutralButton("Rescan", null);
 +
 +        if (connected) {
@@ -674,7 +665,6 @@ index 0000000..c92c240
 +        AlertDialog dlg = builder.create();
 +        dlg.setOnDismissListener(d -> {
 +            stopScan();
-+            cancelPendingBond(act);
 +            if (pickerDialog == dlg) {
 +                pickerDialog = null;
 +                statusLabel = null;
@@ -729,6 +719,8 @@ index 0000000..c92c240
 +            ScanSettings settings = new ScanSettings.Builder()
 +                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
 +                    .build();
++            // Unfiltered BLE scan ensures pedals whose primary advertising packet
++            // omits the 128-bit MIDI UUID still appear immediately.
 +            scanner.startScan(null, settings, cb);
 +            activeScanner = scanner;
 +            activeScanCallback = cb;
@@ -850,20 +842,6 @@ index 0000000..c92c240
 +        }
 +    }
 +
-+    private static void cancelPendingBond(Activity act) {
-+        if (bondTimeoutRunnable != null) {
-+            mainHandler.removeCallbacks(bondTimeoutRunnable);
-+            bondTimeoutRunnable = null;
-+        }
-+        BroadcastReceiver rx = bondReceiver;
-+        bondReceiver = null;
-+        if (rx != null && act != null) {
-+            try {
-+                act.unregisterReceiver(rx);
-+            } catch (Throwable ignored) {}
-+        }
-+    }
-+
 +    private static void dismissDialog() {
 +        if (pickerDialog != null) {
 +            try {
@@ -875,109 +853,8 @@ index 0000000..c92c240
 +        }
 +    }
 +
-+    private static void connectToDevice(Activity act, BluetoothDevice device,
-+                                        String fallbackName, boolean silent) {
-+        if (act == null || device == null) return;
-+        cancelPendingBond(act);
-+
-+        final String targetAddr = device.getAddress();
-+        final String targetName = (fallbackName != null && !fallbackName.isEmpty())
-+                ? fallbackName
-+                : (!safeDeviceName(device).isEmpty() ? safeDeviceName(device) : targetAddr);
-+
-+        // Android BLE MIDI pedals (e.g. M-VAVE Chocolate Plus) often silently
-+        // drop GATT notifications when unbonded, even if openBluetoothDevice()
-+        // returns a handle. Pair first before opening MIDI ports.
-+        final int bondState = safeBondState(device);
-+        if (bondState != BluetoothDevice.BOND_BONDED && !silent) {
-+            connecting = true;
-+            if (statusLabel != null) {
-+                statusLabel.setText("Pairing with " + targetName + " — confirm the Android pairing prompt...");
-+            }
-+            BroadcastReceiver rx = new BroadcastReceiver() {
-+                @Override
-+                public void onReceive(Context context, Intent intent) {
-+                    if (intent == null || !BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(intent.getAction())) {
-+                        return;
-+                    }
-+                    BluetoothDevice changedDev = getBluetoothDeviceExtra(intent);
-+                    if (changedDev == null || targetAddr == null || !targetAddr.equals(changedDev.getAddress())) {
-+                        return;
-+                    }
-+                    int prev = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR);
-+                    int next = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR);
-+                    if (next == BluetoothDevice.BOND_BONDED) {
-+                        Log.i(TAG, "Paired BLE MIDI device: " + targetName + " (" + targetAddr + ")");
-+                        cancelPendingBond(act);
-+                        synchronized (stateLock) {
-+                            BleEntry e = foundDevices.get(targetAddr);
-+                            if (e != null) e.bonded = true;
-+                        }
-+                        refreshListUi();
-+                        if (statusLabel != null) {
-+                            statusLabel.setText("Paired! Opening MIDI connection to " + targetName + "...");
-+                        }
-+                        // Short settle pause lets Android's BLE/MIDI stack finish CCCD setup.
-+                        mainHandler.postDelayed(() ->
-+                                openMidiDeviceInternal(act, changedDev, targetName, targetAddr, false),
-+                                POST_BOND_SETTLE_MS);
-+                    } else if (next == BluetoothDevice.BOND_NONE && prev == BluetoothDevice.BOND_BONDING) {
-+                        cancelPendingBond(act);
-+                        connecting = false;
-+                        if (statusLabel != null) {
-+                            statusLabel.setText("Pairing cancelled or failed for " + targetName + ".");
-+                        }
-+                        Toast.makeText(act, "Pairing cancelled for " + targetName + ".", Toast.LENGTH_SHORT).show();
-+                    }
-+                }
-+            };
-+
-+            try {
-+                IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
-+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-+                    act.registerReceiver(rx, filter, Context.RECEIVER_EXPORTED);
-+                } else {
-+                    act.registerReceiver(rx, filter);
-+                }
-+                bondReceiver = rx;
-+
-+                boolean started = device.createBond();
-+                if (!started) {
-+                    Log.w(TAG, "createBond() returned false; attempting direct openBluetoothDevice");
-+                    cancelPendingBond(act);
-+                    openMidiDeviceInternal(act, device, targetName, targetAddr, false);
-+                    return;
-+                }
-+
-+                bondTimeoutRunnable = () -> {
-+                    cancelPendingBond(act);
-+                    connecting = false;
-+                    if (statusLabel != null) {
-+                        statusLabel.setText("Pairing timed out for " + targetName + ". Try again or pair in Bluetooth Settings.");
-+                    }
-+                };
-+                mainHandler.postDelayed(bondTimeoutRunnable, BOND_TIMEOUT_MS);
-+                return;
-+            } catch (SecurityException se) {
-+                cancelPendingBond(act);
-+                connecting = false;
-+                Log.w(TAG, "SecurityException starting bond", se);
-+                if (statusLabel != null) statusLabel.setText("Bluetooth connect permission denied.");
-+                return;
-+            } catch (Throwable t) {
-+                cancelPendingBond(act);
-+                Log.w(TAG, "Error starting bond; trying direct openBluetoothDevice", t);
-+            }
-+        }
-+
-+        if (statusLabel != null && !silent) {
-+            statusLabel.setText("Connecting to " + targetName + "...");
-+        }
-+        openMidiDeviceInternal(act, device, targetName, targetAddr, silent);
-+    }
-+
 +    private static void openMidiDeviceInternal(Activity act, BluetoothDevice device,
-+                                               String targetName, String targetAddr, boolean silent) {
++                                               String fallbackName, String fallbackAddr, boolean silent) {
 +        if (act == null || device == null) return;
 +        MidiManager mm = (MidiManager) act.getSystemService(Context.MIDI_SERVICE);
 +        if (mm == null) {
@@ -987,8 +864,16 @@ index 0000000..c92c240
 +        }
 +        ensureMidiDeviceCallback(act);
 +
++        final String targetAddr = (fallbackAddr != null && !fallbackAddr.isEmpty())
++                ? fallbackAddr
++                : device.getAddress();
++        final String targetName = (fallbackName != null && !fallbackName.isEmpty())
++                ? fallbackName
++                : (!safeDeviceName(device).isEmpty() ? safeDeviceName(device) : targetAddr);
++
 +        connecting = true;
 +        try {
++            // Pure BLE MIDI direct connection via Android MidiManager (never calls createBond).
 +            mm.openBluetoothDevice(device, midiDevice -> {
 +                connecting = false;
 +                if (midiDevice == null) {
@@ -996,7 +881,7 @@ index 0000000..c92c240
 +                    if (!silent) {
 +                        if (statusLabel != null) {
 +                            statusLabel.setText("Failed to open MIDI on " + targetName
-+                                    + ". Confirm it is in BLE MIDI mode.");
++                                    + ". Confirm it is in BLE MIDI mode (forget it in Bluetooth Settings if paired as a keyboard).");
 +                        }
 +                        Toast.makeText(
 +                                act,
@@ -1066,7 +951,7 @@ index 0000000..c92c240
 +                            .apply();
 +                } catch (Throwable ignored) {}
 +
-+                Log.i(TAG, "Connected BLE MIDI: " + connectedName + " (" + connectedAddress
++                Log.i(TAG, "Connected BLE MIDI (direct): " + connectedName + " (" + connectedAddress
 +                        + "), id=" + openMidiDeviceId + ", ports=" + opened);
 +                notifyConnectionChanged();
 +                refreshListUi();
@@ -1128,19 +1013,6 @@ index 0000000..c92c240
 +        } catch (UnsatisfiedLinkError ignored) {
 +        } catch (Throwable t) {
 +            Log.w(TAG, "nativeOnConnectionChanged failed", t);
-+        }
-+    }
-+
-+    @SuppressWarnings("deprecation")
-+    private static BluetoothDevice getBluetoothDeviceExtra(Intent intent) {
-+        if (intent == null) return null;
-+        try {
-+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-+                return intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
-+            }
-+            return intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-+        } catch (Throwable ignored) {
-+            return null;
 +        }
 +    }
 +
