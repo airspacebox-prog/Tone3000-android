@@ -63,10 +63,10 @@ index 73f425f..d11a446 100644
  </manifest>
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java b/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java
 new file mode 100644
-index 0000000..0228355
+index 0000000..c92c240
 --- /dev/null
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java
-@@ -0,0 +1,916 @@
+@@ -0,0 +1,1105 @@
 +package com.TONE3000.TONE3000;
 +
 +import android.Manifest;
@@ -80,8 +80,10 @@ index 0000000..0228355
 +import android.bluetooth.le.ScanRecord;
 +import android.bluetooth.le.ScanResult;
 +import android.bluetooth.le.ScanSettings;
++import android.content.BroadcastReceiver;
 +import android.content.Context;
 +import android.content.Intent;
++import android.content.IntentFilter;
 +import android.content.SharedPreferences;
 +import android.content.pm.PackageManager;
 +import android.graphics.Color;
@@ -119,11 +121,11 @@ index 0000000..0228355
 +/**
 + * Native Android Bluetooth LE MIDI bridge for TONE3000.
 + *
-+ * Uses Android's built-in BluetoothLeScanner + MidiManager.openBluetoothDevice()
-+ * with zero extra Gradle dependencies. Forwards parsed MIDI channel messages
-+ * (CC / Note / Program Change / etc.) straight into the native MidiMapper via JNI,
-+ * so controllers like M-VAVE Chocolate Plus (Advanced Mode) work directly over
-+ * both Oboe and USB Direct audio paths.
++ * Uses Android's built-in BluetoothLeScanner + Bluetooth bonding +
++ * MidiManager.openBluetoothDevice() with zero extra Gradle dependencies.
++ * Forwards parsed MIDI channel messages (CC / Note / Program Change / etc.)
++ * straight into the native MidiMapper via JNI, working across both Oboe and
++ * USB Direct audio paths.
 + */
 +public final class BleMidiBridge {
 +    private static final String TAG = "TONE3000_BLEMIDI";
@@ -132,6 +134,8 @@ index 0000000..0228355
 +    private static final String KEY_LAST_NAME = "last_device_name";
 +    private static final int REQ_BLE_PERMISSIONS = 42031;
 +    private static final long SCAN_TIMEOUT_MS = 15000L;
++    private static final long BOND_TIMEOUT_MS = 25000L;
++    private static final long POST_BOND_SETTLE_MS = 350L;
 +
 +    private static final UUID MIDI_SERVICE_UUID =
 +            UUID.fromString("03B80E5A-EDE8-4B33-A751-6CE34EC4C700");
@@ -143,6 +147,11 @@ index 0000000..0228355
 +    private static BluetoothLeScanner activeScanner = null;
 +    private static ScanCallback activeScanCallback = null;
 +    private static Runnable scanStopRunnable = null;
++    private static BroadcastReceiver bondReceiver = null;
++    private static Runnable bondTimeoutRunnable = null;
++    private static MidiManager registeredMidiManager = null;
++    private static MidiManager.DeviceCallback midiDeviceCallback = null;
++
 +    private static AlertDialog pickerDialog = null;
 +    private static TextView statusLabel = null;
 +    private static ArrayAdapter<BleEntry> listAdapter = null;
@@ -150,6 +159,7 @@ index 0000000..0228355
 +    private static final List<BleEntry> displayedDevices = new ArrayList<>();
 +
 +    private static MidiDevice openMidiDevice = null;
++    private static int openMidiDeviceId = -1;
 +    private static final List<MidiOutputPort> openOutputPorts = new ArrayList<>();
 +    private static volatile boolean enabled = true;
 +    private static volatile boolean connected = false;
@@ -163,6 +173,7 @@ index 0000000..0228355
 +
 +    private static native void nativeOnMidiMessage(int status, int data1, int data2, int length);
 +    private static native void nativeOnConnectionChanged(boolean connected, String name, String address);
++    private static native void nativeSavePluginState();
 +
 +    private BleMidiBridge() {}
 +
@@ -202,10 +213,12 @@ index 0000000..0228355
 +
 +        int sortRank() {
 +            if (connected && address.equals(connectedAddress)) return 0;
-+            if (hasMidiUuid) return 1;
-+            if (looksLikeMidiPedal()) return 2;
-+            if (bonded) return 3;
-+            return 4;
++            if (hasMidiUuid && bonded) return 1;
++            if (hasMidiUuid) return 2;
++            if (looksLikeMidiPedal() && bonded) return 3;
++            if (looksLikeMidiPedal()) return 4;
++            if (bonded) return 5;
++            return 6;
 +        }
 +
 +        String displayTitle() {
@@ -239,9 +252,7 @@ index 0000000..0228355
 +                final int b = buffer[i] & 0xFF;
 +
 +                // System Real-Time messages can appear anywhere without breaking state.
-+                if (b >= 0xF8) {
-+                    continue;
-+                }
++                if (b >= 0xF8) continue;
 +
 +                if (b == 0xF0) {
 +                    inSysEx = true;
@@ -254,22 +265,16 @@ index 0000000..0228355
 +                    inSysEx = false;
 +                    continue;
 +                }
-+                if (inSysEx) {
-+                    continue;
-+                }
++                if (inSysEx) continue;
 +
 +                if ((b & 0x80) != 0) {
 +                    // System Common messages (0xF1..0xF6) clear running status.
 +                    if (b >= 0xF0) {
 +                        runningStatus = 0;
 +                        have = 0;
-+                        if (b == 0xF1 || b == 0xF3) {
-+                            needed = 1;
-+                        } else if (b == 0xF2) {
-+                            needed = 2;
-+                        } else {
-+                            needed = 0;
-+                        }
++                        if (b == 0xF1 || b == 0xF3) needed = 1;
++                        else if (b == 0xF2) needed = 2;
++                        else needed = 0;
 +                        continue;
 +                    }
 +                    runningStatus = b;
@@ -279,9 +284,7 @@ index 0000000..0228355
 +                    continue;
 +                }
 +
-+                if (runningStatus == 0 || needed == 0) {
-+                    continue;
-+                }
++                if (runningStatus == 0 || needed == 0) continue;
 +
 +                if (needed == 1) {
 +                    dispatch(runningStatus, b, 0, 2);
@@ -309,20 +312,34 @@ index 0000000..0228355
 +
 +    public static void register(Activity activity) {
 +        activityRef = new WeakReference<>(activity);
++        ensureMidiDeviceCallback(activity);
 +    }
 +
 +    public static void onResume(Activity activity) {
 +        activityRef = new WeakReference<>(activity);
++        ensureMidiDeviceCallback(activity);
 +        if (!triedAutoReconnect && !connected && !connecting) {
 +            triedAutoReconnect = true;
 +            trySilentReconnect(activity);
 +        }
 +    }
 +
++    public static void savePluginState() {
++        try {
++            nativeSavePluginState();
++        } catch (UnsatisfiedLinkError ignored) {
++            // Native library may not be loaded during very early startup/teardown.
++        } catch (Throwable t) {
++            Log.w(TAG, "nativeSavePluginState failed", t);
++        }
++    }
++
 +    public static void onDestroy(Activity activity) {
 +        stopScan();
++        cancelPendingBond(activity);
 +        dismissDialog();
 +        if (activity != null && activity.isFinishing()) {
++            unregisterMidiDeviceCallback();
 +            disconnectInternal(false);
 +        }
 +        Activity cur = activityRef.get();
@@ -415,6 +432,40 @@ index 0000000..0228355
 +        return true;
 +    }
 +
++    private static void ensureMidiDeviceCallback(Activity act) {
++        if (act == null || registeredMidiManager != null) return;
++        try {
++            MidiManager mm = (MidiManager) act.getSystemService(Context.MIDI_SERVICE);
++            if (mm == null) return;
++            MidiManager.DeviceCallback cb = new MidiManager.DeviceCallback() {
++                @Override
++                public void onDeviceRemoved(MidiDeviceInfo device) {
++                    if (device == null) return;
++                    if (connected && openMidiDeviceId >= 0 && device.getId() == openMidiDeviceId) {
++                        Log.i(TAG, "BLE MIDI device removed/disconnected: " + connectedName);
++                        disconnectInternal(false);
++                        refreshListUi();
++                    }
++                }
++            };
++            mm.registerDeviceCallback(cb, mainHandler);
++            registeredMidiManager = mm;
++            midiDeviceCallback = cb;
++        } catch (Throwable t) {
++            Log.w(TAG, "Could not register MidiManager.DeviceCallback", t);
++        }
++    }
++
++    private static void unregisterMidiDeviceCallback() {
++        if (registeredMidiManager != null && midiDeviceCallback != null) {
++            try {
++                registeredMidiManager.unregisterDeviceCallback(midiDeviceCallback);
++            } catch (Throwable ignored) {}
++        }
++        registeredMidiManager = null;
++        midiDeviceCallback = null;
++    }
++
 +    private static String[] requiredPermissions() {
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
 +            return new String[] {
@@ -455,6 +506,8 @@ index 0000000..0228355
 +            if (adapter == null || !adapter.isEnabled()) return;
 +            BluetoothDevice device = adapter.getRemoteDevice(lastAddr);
 +            if (device == null) return;
++            // Only silently auto-reconnect already-bonded pedals so no system dialog pops up unexpectedly.
++            if (safeBondState(device) != BluetoothDevice.BOND_BONDED) return;
 +            String savedName = prefs.getString(KEY_LAST_NAME, "");
 +            connectToDevice(act, device, savedName, /*silent=*/true);
 +        } catch (Throwable t) {
@@ -493,7 +546,7 @@ index 0000000..0228355
 +            displayedDevices.clear();
 +        }
 +
-+        // Seed list with bonded devices so already-paired pedals appear immediately.
++        // Seed list with already-paired devices so bonded pedals appear immediately.
 +        try {
 +            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
 +            if (bonded != null) {
@@ -521,7 +574,7 @@ index 0000000..0228355
 +        status.setPadding(0, 0, 0, dp(act, 8));
 +        status.setText(connected
 +                ? ("Connected: " + connectedName + " — tap a device to switch or tap it again to disconnect.")
-+                : "Scanning for BLE MIDI pedals (put Chocolate Plus in BLE MIDI / Advanced Mode)...");
++                : "Scanning for BLE MIDI pedals (unpaired devices will pair automatically)...");
 +        root.addView(status);
 +        statusLabel = status;
 +
@@ -564,8 +617,10 @@ index 0000000..0228355
 +
 +                    StringBuilder sub = new StringBuilder(entry.address);
 +                    if (isThisConnected) sub.append("  ·  Connected (tap to disconnect)");
-+                    else if (entry.hasMidiUuid) sub.append("  ·  BLE MIDI");
++                    else if (entry.hasMidiUuid && entry.bonded) sub.append("  ·  BLE MIDI · Paired");
++                    else if (entry.hasMidiUuid) sub.append("  ·  BLE MIDI · Pair & connect");
 +                    else if (entry.bonded) sub.append("  ·  Paired");
++                    else sub.append("  ·  Pair & connect");
 +                    if (entry.rssi > -200) sub.append("  ·  ").append(entry.rssi).append(" dBm");
 +                    subtitle.setText(sub.toString());
 +                    subtitle.setTextColor(isThisConnected
@@ -596,9 +651,6 @@ index 0000000..0228355
 +                return;
 +            }
 +            stopScan();
-+            if (statusLabel != null) {
-+                statusLabel.setText("Connecting to " + entry.displayTitle() + "...");
-+            }
 +            connectToDevice(act, entry.device, entry.displayTitle(), /*silent=*/false);
 +        });
 +
@@ -606,7 +658,10 @@ index 0000000..0228355
 +                act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
 +                .setTitle("Bluetooth MIDI")
 +                .setView(root)
-+                .setPositiveButton("Close", (d, w) -> stopScan())
++                .setPositiveButton("Close", (d, w) -> {
++                    stopScan();
++                    cancelPendingBond(act);
++                })
 +                .setNeutralButton("Rescan", null);
 +
 +        if (connected) {
@@ -619,6 +674,7 @@ index 0000000..0228355
 +        AlertDialog dlg = builder.create();
 +        dlg.setOnDismissListener(d -> {
 +            stopScan();
++            cancelPendingBond(act);
 +            if (pickerDialog == dlg) {
 +                pickerDialog = null;
 +                statusLabel = null;
@@ -673,8 +729,6 @@ index 0000000..0228355
 +            ScanSettings settings = new ScanSettings.Builder()
 +                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
 +                    .build();
-+            // Unfiltered scan guarantees pedals whose primary advertisement omits
-+            // the 128-bit MIDI UUID (like certain M-VAVE modes) still show up.
 +            scanner.startScan(null, settings, cb);
 +            activeScanner = scanner;
 +            activeScanCallback = cb;
@@ -729,8 +783,8 @@ index 0000000..0228355
 +
 +        String devName = safeDeviceName(device);
 +        String bestName = !recName.isEmpty() ? recName : devName;
++        boolean isBonded = safeBondState(device) == BluetoothDevice.BOND_BONDED;
 +
-+        // Skip completely anonymous BLE beacons unless they explicitly advertise MIDI.
 +        if (bestName.isEmpty() && !hasMidiUuid) {
 +            synchronized (stateLock) {
 +                if (!foundDevices.containsKey(addr)) return;
@@ -741,7 +795,7 @@ index 0000000..0228355
 +        synchronized (stateLock) {
 +            BleEntry existing = foundDevices.get(addr);
 +            if (existing == null) {
-+                foundDevices.put(addr, new BleEntry(device, addr, bestName, hasMidiUuid, false, result.getRssi()));
++                foundDevices.put(addr, new BleEntry(device, addr, bestName, hasMidiUuid, isBonded, result.getRssi()));
 +                changed = true;
 +            } else {
 +                if (existing.name.isEmpty() && !bestName.isEmpty()) {
@@ -750,6 +804,10 @@ index 0000000..0228355
 +                }
 +                if (hasMidiUuid && !existing.hasMidiUuid) {
 +                    existing.hasMidiUuid = true;
++                    changed = true;
++                }
++                if (isBonded != existing.bonded) {
++                    existing.bonded = isBonded;
 +                    changed = true;
 +                }
 +                if (Math.abs(existing.rssi - result.getRssi()) >= 6) {
@@ -792,6 +850,20 @@ index 0000000..0228355
 +        }
 +    }
 +
++    private static void cancelPendingBond(Activity act) {
++        if (bondTimeoutRunnable != null) {
++            mainHandler.removeCallbacks(bondTimeoutRunnable);
++            bondTimeoutRunnable = null;
++        }
++        BroadcastReceiver rx = bondReceiver;
++        bondReceiver = null;
++        if (rx != null && act != null) {
++            try {
++                act.unregisterReceiver(rx);
++            } catch (Throwable ignored) {}
++        }
++    }
++
 +    private static void dismissDialog() {
 +        if (pickerDialog != null) {
 +            try {
@@ -806,16 +878,114 @@ index 0000000..0228355
 +    private static void connectToDevice(Activity act, BluetoothDevice device,
 +                                        String fallbackName, boolean silent) {
 +        if (act == null || device == null) return;
-+        MidiManager mm = (MidiManager) act.getSystemService(Context.MIDI_SERVICE);
-+        if (mm == null) {
-+            if (!silent) Toast.makeText(act, "Android MIDI service unavailable.", Toast.LENGTH_LONG).show();
-+            return;
-+        }
++        cancelPendingBond(act);
 +
 +        final String targetAddr = device.getAddress();
 +        final String targetName = (fallbackName != null && !fallbackName.isEmpty())
 +                ? fallbackName
 +                : (!safeDeviceName(device).isEmpty() ? safeDeviceName(device) : targetAddr);
++
++        // Android BLE MIDI pedals (e.g. M-VAVE Chocolate Plus) often silently
++        // drop GATT notifications when unbonded, even if openBluetoothDevice()
++        // returns a handle. Pair first before opening MIDI ports.
++        final int bondState = safeBondState(device);
++        if (bondState != BluetoothDevice.BOND_BONDED && !silent) {
++            connecting = true;
++            if (statusLabel != null) {
++                statusLabel.setText("Pairing with " + targetName + " — confirm the Android pairing prompt...");
++            }
++            BroadcastReceiver rx = new BroadcastReceiver() {
++                @Override
++                public void onReceive(Context context, Intent intent) {
++                    if (intent == null || !BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(intent.getAction())) {
++                        return;
++                    }
++                    BluetoothDevice changedDev = getBluetoothDeviceExtra(intent);
++                    if (changedDev == null || targetAddr == null || !targetAddr.equals(changedDev.getAddress())) {
++                        return;
++                    }
++                    int prev = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR);
++                    int next = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR);
++                    if (next == BluetoothDevice.BOND_BONDED) {
++                        Log.i(TAG, "Paired BLE MIDI device: " + targetName + " (" + targetAddr + ")");
++                        cancelPendingBond(act);
++                        synchronized (stateLock) {
++                            BleEntry e = foundDevices.get(targetAddr);
++                            if (e != null) e.bonded = true;
++                        }
++                        refreshListUi();
++                        if (statusLabel != null) {
++                            statusLabel.setText("Paired! Opening MIDI connection to " + targetName + "...");
++                        }
++                        // Short settle pause lets Android's BLE/MIDI stack finish CCCD setup.
++                        mainHandler.postDelayed(() ->
++                                openMidiDeviceInternal(act, changedDev, targetName, targetAddr, false),
++                                POST_BOND_SETTLE_MS);
++                    } else if (next == BluetoothDevice.BOND_NONE && prev == BluetoothDevice.BOND_BONDING) {
++                        cancelPendingBond(act);
++                        connecting = false;
++                        if (statusLabel != null) {
++                            statusLabel.setText("Pairing cancelled or failed for " + targetName + ".");
++                        }
++                        Toast.makeText(act, "Pairing cancelled for " + targetName + ".", Toast.LENGTH_SHORT).show();
++                    }
++                }
++            };
++
++            try {
++                IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                    act.registerReceiver(rx, filter, Context.RECEIVER_EXPORTED);
++                } else {
++                    act.registerReceiver(rx, filter);
++                }
++                bondReceiver = rx;
++
++                boolean started = device.createBond();
++                if (!started) {
++                    Log.w(TAG, "createBond() returned false; attempting direct openBluetoothDevice");
++                    cancelPendingBond(act);
++                    openMidiDeviceInternal(act, device, targetName, targetAddr, false);
++                    return;
++                }
++
++                bondTimeoutRunnable = () -> {
++                    cancelPendingBond(act);
++                    connecting = false;
++                    if (statusLabel != null) {
++                        statusLabel.setText("Pairing timed out for " + targetName + ". Try again or pair in Bluetooth Settings.");
++                    }
++                };
++                mainHandler.postDelayed(bondTimeoutRunnable, BOND_TIMEOUT_MS);
++                return;
++            } catch (SecurityException se) {
++                cancelPendingBond(act);
++                connecting = false;
++                Log.w(TAG, "SecurityException starting bond", se);
++                if (statusLabel != null) statusLabel.setText("Bluetooth connect permission denied.");
++                return;
++            } catch (Throwable t) {
++                cancelPendingBond(act);
++                Log.w(TAG, "Error starting bond; trying direct openBluetoothDevice", t);
++            }
++        }
++
++        if (statusLabel != null && !silent) {
++            statusLabel.setText("Connecting to " + targetName + "...");
++        }
++        openMidiDeviceInternal(act, device, targetName, targetAddr, silent);
++    }
++
++    private static void openMidiDeviceInternal(Activity act, BluetoothDevice device,
++                                               String targetName, String targetAddr, boolean silent) {
++        if (act == null || device == null) return;
++        MidiManager mm = (MidiManager) act.getSystemService(Context.MIDI_SERVICE);
++        if (mm == null) {
++            connecting = false;
++            if (!silent) Toast.makeText(act, "Android MIDI service unavailable.", Toast.LENGTH_LONG).show();
++            return;
++        }
++        ensureMidiDeviceCallback(act);
 +
 +        connecting = true;
 +        try {
@@ -837,7 +1007,6 @@ index 0000000..0228355
 +                    return;
 +                }
 +
-+                // Close any previous device first without clearing saved preference.
 +                disconnectInternal(false);
 +                midiFramer.reset();
 +
@@ -850,10 +1019,7 @@ index 0000000..0228355
 +                        if (statusLabel != null) {
 +                            statusLabel.setText(targetName + " has no MIDI output port (not in BLE MIDI mode?).");
 +                        }
-+                        Toast.makeText(
-+                                act,
-+                                targetName + " has no MIDI output port.",
-+                                Toast.LENGTH_LONG).show();
++                        Toast.makeText(act, targetName + " has no MIDI output port.", Toast.LENGTH_LONG).show();
 +                    }
 +                    return;
 +                }
@@ -879,15 +1045,14 @@ index 0000000..0228355
 +
 +                if (opened == 0) {
 +                    try { midiDevice.close(); } catch (Throwable ignored) {}
-+                    if (!silent) {
-+                        if (statusLabel != null) {
-+                            statusLabel.setText("Could not open MIDI port on " + targetName + ".");
-+                        }
++                    if (!silent && statusLabel != null) {
++                        statusLabel.setText("Could not open MIDI port on " + targetName + ".");
 +                    }
 +                    return;
 +                }
 +
 +                openMidiDevice = midiDevice;
++                openMidiDeviceId = info != null ? info.getId() : -1;
 +                connected = true;
 +                enabled = true;
 +                connectedName = targetName;
@@ -902,7 +1067,7 @@ index 0000000..0228355
 +                } catch (Throwable ignored) {}
 +
 +                Log.i(TAG, "Connected BLE MIDI: " + connectedName + " (" + connectedAddress
-+                        + "), ports=" + opened);
++                        + "), id=" + openMidiDeviceId + ", ports=" + opened);
 +                notifyConnectionChanged();
 +                refreshListUi();
 +                if (!silent) {
@@ -934,6 +1099,7 @@ index 0000000..0228355
 +            try { openMidiDevice.close(); } catch (Throwable ignored) {}
 +            openMidiDevice = null;
 +        }
++        openMidiDeviceId = -1;
 +        midiFramer.reset();
 +        final boolean wasConnected = connected;
 +        connected = false;
@@ -960,9 +1126,32 @@ index 0000000..0228355
 +        try {
 +            nativeOnConnectionChanged(connected, getConnectedDeviceName(), getConnectedDeviceAddress());
 +        } catch (UnsatisfiedLinkError ignored) {
-+            // Native side may not have finished registering yet during early teardown.
 +        } catch (Throwable t) {
 +            Log.w(TAG, "nativeOnConnectionChanged failed", t);
++        }
++    }
++
++    @SuppressWarnings("deprecation")
++    private static BluetoothDevice getBluetoothDeviceExtra(Intent intent) {
++        if (intent == null) return null;
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                return intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
++            }
++            return intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
++        } catch (Throwable ignored) {
++            return null;
++        }
++    }
++
++    private static int safeBondState(BluetoothDevice device) {
++        if (device == null) return BluetoothDevice.BOND_NONE;
++        try {
++            return device.getBondState();
++        } catch (SecurityException ignored) {
++            return BluetoothDevice.BOND_NONE;
++        } catch (Throwable ignored) {
++            return BluetoothDevice.BOND_NONE;
 +        }
 +    }
 +
@@ -984,7 +1173,7 @@ index 0000000..0228355
 +    }
 +}
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
-index e9fc93a..ab54088 100644
+index e9fc93a..2a1c483 100644
 --- a/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/MainActivity.java
 @@ -5,9 +5,16 @@ import android.content.Intent;
@@ -1013,7 +1202,7 @@ index e9fc93a..ab54088 100644
  
          // Debug hook for the automated M3 measurement: create or remove the
          // marker the native side reads when registering the device type.
-@@ -78,13 +87,104 @@ public class MainActivity extends JuceActivity
+@@ -78,13 +87,118 @@ public class MainActivity extends JuceActivity
          // beyond refreshing the notification.
          AudioSessionService.startIfPermitted (this);
          UsbDirectBridge.ensurePermission (this);
@@ -1109,6 +1298,20 @@ index e9fc93a..ab54088 100644
 +        if (BleMidiBridge.onRequestPermissionsResult (this, requestCode, permissions, grantResults))
 +            return;
 +        super.onRequestPermissionsResult (requestCode, permissions, grantResults);
++    }
++
++    @Override
++    protected void onPause()
++    {
++        BleMidiBridge.savePluginState();
++        super.onPause();
++    }
++
++    @Override
++    protected void onStop()
++    {
++        BleMidiBridge.savePluginState();
++        super.onStop();
      }
  
      @Override
@@ -2725,6 +2928,20 @@ index a7e391b..938bb1a 100644
  
        pool.aliveWorkers.fetch_add(1, std::memory_order_release);
  
+diff --git a/plugin/include/StandaloneAudioSettings.h b/plugin/include/StandaloneAudioSettings.h
+index 7f37f31..06888a2 100644
+--- a/plugin/include/StandaloneAudioSettings.h
++++ b/plugin/include/StandaloneAudioSettings.h
+@@ -52,6 +52,9 @@ public:
+   /** True when running under the standalone plugin holder. */
+   static bool isAvailable();
+ 
++  /** Immediately persist plugin state (including MIDI mappings) to disk. */
++  static void saveStateNow();
++
+   /** Full settings snapshot for the UI (see buildState for the shape). */
+   juce::var getState();
+ 
 diff --git a/plugin/include/UsbDirectAudioDevice.h b/plugin/include/UsbDirectAudioDevice.h
 index 635002f..01b065c 100644
 --- a/plugin/include/UsbDirectAudioDevice.h
@@ -3873,7 +4090,7 @@ index 60e2e4a..024a43b 100644
        for (const auto& [modelId, modelData] : block->modelCache) {
          // Only models the block's tone still references are persisted: the
 diff --git a/plugin/src/StandaloneAudioSettings.cpp b/plugin/src/StandaloneAudioSettings.cpp
-index 3303d27..0f2a83a 100644
+index 3303d27..667c51f 100644
 --- a/plugin/src/StandaloneAudioSettings.cpp
 +++ b/plugin/src/StandaloneAudioSettings.cpp
 @@ -6,6 +6,7 @@
@@ -4087,7 +4304,27 @@ index 3303d27..0f2a83a 100644
    setInputMetering(false);
    if (auto* dm = deviceManager())
      dm->removeChangeListener(this);
-@@ -194,8 +374,11 @@ void StandaloneAudioSettings::changeListenerCallback(juce::ChangeBroadcaster*) {
+@@ -173,6 +353,19 @@ bool StandaloneAudioSettings::isAvailable() {
+   return holder() != nullptr;
+ }
+ 
++void StandaloneAudioSettings::saveStateNow() {
++#if JucePlugin_Build_Standalone && !JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP
++  auto* h = holder();
++  if (h == nullptr)
++    return;
++  h->savePluginState();
++  // savePluginState() only writes into PropertySet memory; flush immediately
++  // so Android cannot suspend or kill the process before the 3s timer fires.
++  if (auto* file = dynamic_cast<juce::PropertiesFile*>(h->settings.get()))
++    file->saveIfNeeded();
++#endif
++}
++
+ void StandaloneAudioSettings::changeListenerCallback(juce::ChangeBroadcaster*) {
+   // Fires for every device-manager change: our own setters, hot-plugs,
+   // devices vanishing mid-session, vendor control panel edits. Re-run the
+@@ -194,8 +387,11 @@ void StandaloneAudioSettings::changeListenerCallback(juce::ChangeBroadcaster*) {
            juce::String(device->getInputLatencyInSamples()) + " / out " +
            juce::String(device->getOutputLatencyInSamples()) + " samples, xruns " +
            juce::String(device->getXRunCount());
@@ -4100,7 +4337,7 @@ index 3303d27..0f2a83a 100644
        juce::Logger::writeToLog(line);
      }
    }
-@@ -311,14 +494,17 @@ juce::var StandaloneAudioSettings::getState() {
+@@ -311,14 +507,17 @@ juce::var StandaloneAudioSettings::getState() {
    obj->setProperty("xrunCount", device != nullptr ? device->getXRunCount() : 0);
    double driftPpm = 0.0;
    bool hasDrift = false;
@@ -4118,7 +4355,7 @@ index 3303d27..0f2a83a 100644
  
    obj->setProperty("hasControlPanel", device != nullptr && device->hasControlPanel());
    obj->setProperty("hearYourself",
-@@ -345,8 +531,22 @@ juce::var StandaloneAudioSettings::getState() {
+@@ -345,8 +544,22 @@ juce::var StandaloneAudioSettings::getState() {
      midiIn->setProperty("enabled", dm->isMidiInputDeviceEnabled(input.identifier));
      midiInputs.add(juce::var(midiIn));
    }
@@ -4141,7 +4378,7 @@ index 3303d27..0f2a83a 100644
  
    return state;
  }
-@@ -670,6 +870,14 @@ juce::var StandaloneAudioSettings::openMicSettings() {
+@@ -670,6 +883,14 @@ juce::var StandaloneAudioSettings::openMicSettings() {
  
  juce::var StandaloneAudioSettings::setMidiInputEnabled(const juce::String& identifier,
                                                         bool enabled) {
@@ -4156,7 +4393,7 @@ index 3303d27..0f2a83a 100644
    auto* dm = deviceManager();
    if (dm == nullptr)
      return makeResult("Audio settings are unavailable.");
-@@ -682,12 +890,50 @@ juce::var StandaloneAudioSettings::setMidiInputEnabled(const juce::String& ident
+@@ -682,12 +903,55 @@ juce::var StandaloneAudioSettings::setMidiInputEnabled(const juce::String& ident
  }
  
  juce::var StandaloneAudioSettings::openBluetoothMidiPairing() {
@@ -4171,8 +4408,8 @@ index 3303d27..0f2a83a 100644
    juce::BluetoothMidiDevicePairingDialogue::open();
    return makeResult({});
 +#endif
- }
- 
++}
++
 +#if JUCE_ANDROID
 +extern "C" JNIEXPORT void JNICALL
 +Java_com_TONE3000_TONE3000_BleMidiBridge_nativeOnMidiMessage(JNIEnv*, jclass,
@@ -4188,8 +4425,8 @@ index 3303d27..0f2a83a 100644
 +  std::lock_guard<std::mutex> lock(gBleMidiMutex);
 +  if (gBleMidiProcessor != nullptr)
 +    gBleMidiProcessor->enqueueExternalMidi(msg);
-+}
-+
+ }
+ 
 +extern "C" JNIEXPORT void JNICALL
 +Java_com_TONE3000_TONE3000_BleMidiBridge_nativeOnConnectionChanged(JNIEnv*, jclass,
 +                                                                   jboolean, jstring, jstring) {
@@ -4202,12 +4439,17 @@ index 3303d27..0f2a83a 100644
 +    if (cb) cb();
 +  });
 +}
++
++extern "C" JNIEXPORT void JNICALL
++Java_com_TONE3000_TONE3000_BleMidiBridge_nativeSavePluginState(JNIEnv*, jclass) {
++  StandaloneAudioSettings::saveStateNow();
++}
 +#endif
 +
  //==============================================================================
  // Input metering
  
-@@ -1068,6 +1314,22 @@ bool StandaloneAudioSettings::computeFeedbackRisk() const {
+@@ -1068,6 +1332,22 @@ bool StandaloneAudioSettings::computeFeedbackRisk() const {
  juce::var StandaloneAudioSettings::finishApply(const juce::String& error) {
    if (error.isEmpty()) {
      rememberCurrentSetup();
@@ -4861,7 +5103,7 @@ index d12bb0f..6df57f1 100644
    virtual bool canOpenDateTimeSettings() = 0;
    virtual bool openDateTimeSettings() = 0;
 diff --git a/plugin/ui/backend/ProcessorBackend.cpp b/plugin/ui/backend/ProcessorBackend.cpp
-index 5ca6fb4..6ce62b1 100644
+index 5ca6fb4..42909b2 100644
 --- a/plugin/ui/backend/ProcessorBackend.cpp
 +++ b/plugin/ui/backend/ProcessorBackend.cpp
 @@ -1,5 +1,6 @@
@@ -4871,8 +5113,13 @@ index 5ca6fb4..6ce62b1 100644
  #include "WindowKeyEvents.h"
  
  namespace t3k::ui {
-@@ -18,11 +19,28 @@ ProcessorBackend::ProcessorBackend(TONE3000Processor& processor, juce::Component
+@@ -16,13 +17,33 @@ ProcessorBackend::ProcessorBackend(TONE3000Processor& processor, juce::Component
+   // MIDI map push (all builds): learn commits, removals and state restores
+   // land as one event so the settings UI re-pulls instead of polling.
    processor_.midiMapper.onChanged = [this] {
++#if JUCE_ANDROID
++    StandaloneAudioSettings::saveStateNow();
++#endif
      listeners.call([](Listener& l) { l.midiMapChanged(); });
    };
 +#if JUCE_ANDROID
@@ -4900,7 +5147,7 @@ index 5ca6fb4..6ce62b1 100644
    // Tear down the audio settings controller before the listeners it reports to.
    audioSettings_.reset();
    // The tuner and block spectrum analyzers are only useful while the UI is
-@@ -49,6 +67,10 @@ std::string ProcessorBackend::loadTone(const juce::String& toneJson,
+@@ -49,6 +70,10 @@ std::string ProcessorBackend::loadTone(const juce::String& toneJson,
                                         const std::string& targetInsertId) {
    return processor_.loadTone(toneJson, targetInsertId);
  }
@@ -4911,7 +5158,7 @@ index 5ca6fb4..6ce62b1 100644
  juce::var ProcessorBackend::loadLocalTonePath(const juce::File& source,
                                                const std::string& targetInsertId) {
    return processor_.loadLocalTonePath(source, targetInsertId);
-@@ -236,7 +258,7 @@ juce::var ProcessorBackend::pollAutoOffset() { return processor_.pollAutoOffset(
+@@ -236,7 +261,7 @@ juce::var ProcessorBackend::pollAutoOffset() { return processor_.pollAutoOffset(
  juce::String ProcessorBackend::pluginVersion() { return JucePlugin_VersionString; }
  juce::String ProcessorBackend::uniqueDeviceId() { return juce::SystemStats::getUniqueDeviceID(); }
  void ProcessorBackend::setAccessToken(const juce::String& token) {
@@ -4920,7 +5167,7 @@ index 5ca6fb4..6ce62b1 100644
  }
  void ProcessorBackend::copyToClipboard(const juce::String& text) {
    juce::SystemClipboard::copyTextToClipboard(text);
-@@ -269,6 +291,11 @@ bool ProcessorBackend::canOpenPresetsFolder() {
+@@ -269,6 +294,11 @@ bool ProcessorBackend::canOpenPresetsFolder() {
  }
  
  bool ProcessorBackend::openPresetsFolder() {
@@ -4932,7 +5179,7 @@ index 5ca6fb4..6ce62b1 100644
    const juce::File dir = processor_.getUserPresetsDir();
    // A fresh install has no folder until the first save; make it so the
    // user lands somewhere they can drop files into.
-@@ -276,6 +303,33 @@ bool ProcessorBackend::openPresetsFolder() {
+@@ -276,6 +306,33 @@ bool ProcessorBackend::openPresetsFolder() {
    // startAsProcess opens the folder itself (Finder / Explorer / xdg-open);
    // revealToUser would select it inside its parent instead.
    return dir.startAsProcess();
@@ -6068,7 +6315,7 @@ index cef96e9..ed55407 100644
    BannerPhase bannerPhase_ = BannerPhase::hidden;
    DelayedCall bannerWait_;
 diff --git a/plugin/ui/views/PresetBar.cpp b/plugin/ui/views/PresetBar.cpp
-index 03eb9c1..d10e71e 100644
+index 03eb9c1..34dc019 100644
 --- a/plugin/ui/views/PresetBar.cpp
 +++ b/plugin/ui/views/PresetBar.cpp
 @@ -20,8 +20,8 @@ namespace {
@@ -6255,6 +6502,24 @@ index 03eb9c1..d10e71e 100644
 +      trash_ = std::make_unique<GlyphButton>(Icon::Trash2, design::kCoarsePointer ? 18 : 13, design::kCoarsePointer ? 7 : 3, help::Key::presetDelete);
        trash_->onClick = [this] { panel_.owner_.services_.presets.remove(preset_.id); };
        addAndMakeVisible(*trash_);
+     }
+@@ -340,7 +379,7 @@ public:
+     if (pc_) {
+       const auto font = Fonts::mono(11);
+       const auto label = "PC " + juce::String(*pc_);
+-      paint::text(g, label, pcArea_, font, kMutedText);
++      paint::text(g, label, pcArea_, font, kMutedText, juce::Justification::centredRight);
+     }
+   }
+ 
+@@ -357,7 +396,7 @@ public:
+     if (pencil_) takeRight(*pencil_);
+     if (pc_) {
+       const auto font = Fonts::mono(11);
+-      const int w = juce::roundToInt(Fonts::width(font, "PC " + juce::String(*pc_)));
++      const int w = juce::jmax(48, juce::roundToInt(Fonts::width(font, "PC " + juce::String(*pc_))) + 16);
+       pcArea_ = area.removeFromRight(w);
+       area.removeFromRight(8);
      }
 @@ -382,7 +421,7 @@ private:
    public:
@@ -7619,6 +7884,21 @@ index 2eec71f..a6b7748 100644
    EnergyGlow glow_;
    // The LED shows itself while the clip is latched; the slot hides while
    // the tile is a drop target.
+diff --git a/plugin/ui/views/settings/MidiMapSection.cpp b/plugin/ui/views/settings/MidiMapSection.cpp
+index b62d511..a84abf4 100644
+--- a/plugin/ui/views/settings/MidiMapSection.cpp
++++ b/plugin/ui/views/settings/MidiMapSection.cpp
+@@ -125,8 +125,8 @@ public:
+ private:
+   static int iconsWidth() { return 2 * kIconButton + kIconGap; }
+   int sourceCellWidth() const {
+-    return juce::roundToInt(juce::jmax(Fonts::width(Fonts::mono(kSourcePx), source_),
+-                                       Fonts::width(Fonts::sans(kSubtitlePx), behaviour_)));
++    return juce::jmax(64, juce::roundToInt(juce::jmax(Fonts::width(Fonts::mono(kSourcePx), source_),
++                                                      Fonts::width(Fonts::sans(kSubtitlePx), behaviour_))) + 16);
+   }
+   static int sourceCellHeight() { return monoLineHeight(kSourcePx) + kSubtitleGap + lineHeight(kSubtitlePx); }
+   int trailingWidth() const override { return kRowGap + sourceCellWidth() + kRowGap + iconsWidth(); }
 diff --git a/plugin/ui/views/settings/PluginSettingsPage.cpp b/plugin/ui/views/settings/PluginSettingsPage.cpp
 index 428a10d..53b5d11 100644
 --- a/plugin/ui/views/settings/PluginSettingsPage.cpp
