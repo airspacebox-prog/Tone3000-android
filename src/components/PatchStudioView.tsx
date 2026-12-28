@@ -300,7 +300,7 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.2（優化版）：新增內建 EHX Shimmer (+1 Oct) 殘響模式（沿用現有 Pre-Dly / Decay / Tone / Mod 旋鈕，雙視窗 +12 半音升音回授並含 mono 保護與軟限幅）；並包含效果器方塊「插入」圖示（開關 / 插入 / 切換 / 刪除）、Android SAF 預設資料夾永久授權與雙向同步、單聲道方塊 270 × 270 px、Delay/Reverb 標籤 ×2（觸控 26px / 桌面 21px 防裁切）。完整包含 AndroidAudioAffinity.h / DelayEngine.h / ReverbEngine.h / NamA2Engine.cpp / PresetStorageBridge.java，已通過全新 clone 零缺檔驗證。'
+                    ? 'Patch v5.2（優化版）：新增原生 Android BLE MIDI 橋接（支援 M-VAVE Chocolate Plus 等藍牙 MIDI 踏板，設定內 Bluetooth MIDI 直接掃描連線、支援 CC/Note/PC/Learn 與自動重連，並相容 Oboe 與 USB Direct）；並包含內建 EHX Shimmer (+1 Oct) 殘響模式、效果器方塊「插入」圖示（開關 / 插入 / 切換 / 刪除）、Android SAF 預設資料夾永久授權與雙向同步、單聲道方塊 270 × 270 px、Delay/Reverb 標籤 ×2（觸控 26px / 桌面 21px 防裁切）。完整包含 BleMidiBridge.java / PresetStorageBridge.java / AndroidAudioAffinity.h / DelayEngine.h / ReverbEngine.h / NamA2Engine.cpp，已通過全新 clone 零缺檔驗證。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
