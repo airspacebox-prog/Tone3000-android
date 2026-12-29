@@ -1,0 +1,39 @@
+Counters: rxPkts=2 rxBytes=6 parsed=2 enabled=true conn=false
+Last raw: [B0 2B 7F] | Last parsed: st=0xB0 d1=43 d2=127 len=3
+Native: proc=1 jniRx=2 bad=0 noProc=0 enq=2 drain=2 audioBlks=56170
+---
+Device: Lenovo TB138FC | Android 14 (SDK 34)
+[14:52:44.964] Bridge registered
+[14:53:35.688] Existing MidiManager devices=0
+[14:53:35.701] BLE scan started (LOW_LATENCY)
+[14:53:35.812] SCAN hit: name="FootCtrlPlus" addr=72:12:C9:C4:6E:6D devType=2 bond=true midiUuid=false rssi=-87 uuids=[00001812-0000-1000-8000-00805f9b34fb]
+[14:53:37.926] openBluetoothDevice -> FootCtrlPlus (72:12:C9:C4:6E:6D) devType=2 bond=12 silent=false
+[14:53:37.983] MidiManager.onDeviceAdded: id=14 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[14:53:37.985] openBluetoothDevice OK: id=14 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[14:53:37.987]   portInfo: type=1 num=0 name=""
+[14:53:37.988]   portInfo: type=2 num=0 name=""
+[14:53:37.992] openOutputPort(0) -> OK
+[14:53:37.994] READY connected=FootCtrlPlus id=14 portsOpened=1 | proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=4994
+[14:53:38.542] MidiManager.onDeviceRemoved: id=14 openId=14
+[14:53:38.543] Active BLE MIDI device disconnected: FootCtrlPlus
+[14:53:38.546] Disconnected BLE MIDI (clearSaved=false)
+[14:55:10.634] Existing MidiManager devices=0
+[14:55:10.649] BLE scan started (LOW_LATENCY)
+[14:55:10.788] SCAN hit: name="FootCtrlPlus" addr=72:12:C9:C4:6E:6D devType=2 bond=false midiUuid=false rssi=-90 uuids=[00001812-0000-1000-8000-00805f9b34fb]
+[14:55:12.964] openBluetoothDevice -> FootCtrlPlus (72:12:C9:C4:6E:6D) devType=2 bond=10 silent=false
+[14:55:13.013] MidiManager.onDeviceAdded: id=15 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[14:55:13.015] openBluetoothDevice OK: id=15 type=3 inPorts=1 outPorts=1 priv=false name=FootCtrlPlus
+[14:55:13.016]   portInfo: type=1 num=0 name=""
+[14:55:13.017]   portInfo: type=2 num=0 name=""
+[14:55:13.020] openOutputPort(0) -> OK
+[14:55:13.022] READY connected=FootCtrlPlus id=15 portsOpened=1 | proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=28751
+[14:55:34.020] RX #1 port=0 off=1 len=3 ts=155764904079173 hex=[B0 2A 7F]
+[14:55:34.024] FRAMER #1 -> JNI: st=0xB0 d1=42 d2=127 len=3
+[14:55:37.945] RX #2 port=0 off=1 len=3 ts=155768809508546 hex=[B0 2B 7F]
+[14:55:37.947] FRAMER #2 -> JNI: st=0xB0 d1=43 d2=127 len=3
+[14:55:46.203] MidiManager.onDeviceRemoved: id=15 openId=15
+[14:55:46.205] Active BLE MIDI device disconnected: FootCtrlPlus
+[14:55:46.211] Disconnected BLE MIDI (clearSaved=false)
+[14:57:01.184] Existing MidiManager devices=0
+[14:57:01.192] BLE scan started (LOW_LATENCY)
+[14:57:01.340] SCAN hit: name="FootCtrlPlus" addr=72:12:C9:C4:6E:6D devType=2 bond=false midiUuid=false rssi=-71 uuids=[00001812-0000-1000-8000-00805f9b34fb]

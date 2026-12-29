@@ -1,0 +1,53 @@
+Counters: rxPkts=4 rxBytes=16 parsed=4 enabled=true conn=true
+Last raw: [80 80 C0 00] | Last parsed: st=0xC0 d1=0 d2=0 len=2
+Native: proc=1 jniRx=4 bad=0 noProc=0 enq=4 drain=4 audioBlks=20136
+---
+Device: samsung SM-S9180 | Android 17 (SDK 37)
+[11:40:32.177] Bridge registered (Direct BLE GATT + MidiManager fallback)
+[11:40:34.619] Silent GATT reconnect to FootCtrlPlus (72:12:C9:C4:6E:6D)
+[11:40:34.621] GATT connect -> FootCtrlPlus (72:12:C9:C4:6E:6D) devType=2 bond=10 silent=true
+[11:40:35.075] GATT onConnectionStateChange status=0 newState=2
+[11:40:35.080] GATT discoverServices() -> true
+[11:40:36.260] GATT onServicesDiscovered status=0
+[11:40:36.260] GATT services count=8
+[11:40:36.261]   svc=00001800-0000-1000-8000-00805f9b34fb chars=[00002a00-0000-1000-8000-00805f9b34fb(p=2), 00002a01-0000-1000-8000-00805f9b34fb(p=2), 00002a04-0000-1000-8000-00805f9b34fb(p=2)]
+[11:40:36.261]   svc=00001801-0000-1000-8000-00805f9b34fb chars=[00002a05-0000-1000-8000-00805f9b34fb(p=32)]
+[11:40:36.261]   svc=0000180a-0000-1000-8000-00805f9b34fb chars=[00002a29-0000-1000-8000-00805f9b34fb(p=2), 00002a24-0000-1000-8000-00805f9b34fb(p=2)]
+[11:40:36.261]   svc=0000180f-0000-1000-8000-00805f9b34fb chars=[00002a19-0000-1000-8000-00805f9b34fb(p=18)]
+[11:40:36.261]   svc=00001812-0000-1000-8000-00805f9b34fb chars=[00002a4e-0000-1000-8000-00805f9b34fb(p=6), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=14), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4b-0000-1000-8000-00805f9b34fb(p=2), 00002a33-0000-1000-8000-00805f9b34fb(p=26), 00002a4a-0000-1000-8000-00805f9b34fb(p=2), 00002a4c-0000-1000-8000-00805f9b34fb(p=4)]
+[11:40:36.262]   svc=0000ae40-0000-1000-8000-00805f9b34fb chars=[0000ae41-0000-1000-8000-00805f9b34fb(p=4), 0000ae42-0000-1000-8000-00805f9b34fb(p=16)]
+[11:40:36.262]   svc=03b80e5a-ede8-4b33-a751-6ce34ec4c700 chars=[7772e5db-3868-4112-a1a9-f2669d106bf3(p=22)]
+[11:40:36.262]   svc=0000ae00-0000-1000-8000-00805f9b34fb chars=[0000ae01-0000-1000-8000-00805f9b34fb(p=4), 0000ae02-0000-1000-8000-00805f9b34fb(p=16)]
+[11:40:36.264] setCharacteristicNotification(7772E5DB, true) -> true
+[11:40:36.265] writeDescriptor(CCCD, NOTIFY) -> true
+[11:40:36.290] GATT onDescriptorWrite uuid=00002902-0000-1000-8000-00805f9b34fb status=0
+[11:40:36.291] READY [GATT] connected=FootCtrlPlus | proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=1365
+[11:40:37.260] GATT onConnectionStateChange status=19 newState=0
+[11:40:41.029] BLE scan started (LOW_LATENCY)
+[11:40:42.742] SCAN hit: name="FootCtrlPlus" addr=72:12:C9:C4:6E:6D devType=2 bond=false midiUuid=false rssi=-70 uuids=[00001812-0000-1000-8000-00805f9b34fb]
+[11:40:44.063] GATT connect -> FootCtrlPlus (72:12:C9:C4:6E:6D) devType=2 bond=10 silent=false
+[11:40:44.397] GATT onConnectionStateChange status=0 newState=2
+[11:40:44.399] GATT discoverServices() -> true
+[11:40:45.703] GATT onServicesDiscovered status=0
+[11:40:45.703] GATT services count=8
+[11:40:45.704]   svc=00001800-0000-1000-8000-00805f9b34fb chars=[00002a00-0000-1000-8000-00805f9b34fb(p=2), 00002a01-0000-1000-8000-00805f9b34fb(p=2), 00002a04-0000-1000-8000-00805f9b34fb(p=2)]
+[11:40:45.704]   svc=00001801-0000-1000-8000-00805f9b34fb chars=[00002a05-0000-1000-8000-00805f9b34fb(p=32)]
+[11:40:45.704]   svc=0000180a-0000-1000-8000-00805f9b34fb chars=[00002a29-0000-1000-8000-00805f9b34fb(p=2), 00002a24-0000-1000-8000-00805f9b34fb(p=2)]
+[11:40:45.704]   svc=0000180f-0000-1000-8000-00805f9b34fb chars=[00002a19-0000-1000-8000-00805f9b34fb(p=18)]
+[11:40:45.704]   svc=00001812-0000-1000-8000-00805f9b34fb chars=[00002a4e-0000-1000-8000-00805f9b34fb(p=6), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=14), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4b-0000-1000-8000-00805f9b34fb(p=2), 00002a33-0000-1000-8000-00805f9b34fb(p=26), 00002a4a-0000-1000-8000-00805f9b34fb(p=2), 00002a4c-0000-1000-8000-00805f9b34fb(p=4)]
+[11:40:45.705]   svc=0000ae40-0000-1000-8000-00805f9b34fb chars=[0000ae41-0000-1000-8000-00805f9b34fb(p=4), 0000ae42-0000-1000-8000-00805f9b34fb(p=16)]
+[11:40:45.705]   svc=03b80e5a-ede8-4b33-a751-6ce34ec4c700 chars=[7772e5db-3868-4112-a1a9-f2669d106bf3(p=22)]
+[11:40:45.705]   svc=0000ae00-0000-1000-8000-00805f9b34fb chars=[0000ae01-0000-1000-8000-00805f9b34fb(p=4), 0000ae02-0000-1000-8000-00805f9b34fb(p=16)]
+[11:40:45.706] setCharacteristicNotification(7772E5DB, true) -> true
+[11:40:45.707] writeDescriptor(CCCD, NOTIFY) -> true
+[11:40:45.745] GATT onDescriptorWrite uuid=00002902-0000-1000-8000-00805f9b34fb status=0
+[11:40:45.746] READY [GATT] connected=FootCtrlPlus | proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=6092
+[11:40:59.020] GATT RX #1 len=4 hex=[80 80 C0 00]
+[11:40:59.021] BLE_GATT #1 -> JNI: st=0xC0 d1=0 d2=0 len=2
+[11:41:00.250] GATT RX #2 len=4 hex=[80 80 C0 00]
+[11:41:00.250] BLE_GATT #2 -> JNI: st=0xC0 d1=0 d2=0 len=2
+[11:41:01.046] GATT RX #3 len=4 hex=[80 80 C0 00]
+[11:41:01.046] BLE_GATT #3 -> JNI: st=0xC0 d1=0 d2=0 len=2
+[11:41:01.878] GATT RX #4 len=4 hex=[80 80 C0 00]
+[11:41:01.878] BLE_GATT #4 -> JNI: st=0xC0 d1=0 d2=0 len=2
+[11:41:12.203] BLE scan started (LOW_LATENCY)

@@ -1,0 +1,28 @@
+Counters: rxPkts=0 rxBytes=0 parsed=0 enabled=true conn=true
+Last raw: - | Last parsed: -
+Native: proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=12330
+---
+Device: Razer Razer Edge WiFi | Android 12 (SDK 31)
+[11:24:06.202] Bridge registered (Direct BLE GATT + MidiManager fallback)
+[11:24:07.435] Silent GATT reconnect to FootCtrlPlus (72:12:C9:C4:6E:6D)
+[11:24:07.436] GATT connect -> FootCtrlPlus (72:12:C9:C4:6E:6D) devType=2 bond=12 silent=true
+[11:24:07.566] GATT onConnectionStateChange status=0 newState=2
+[11:24:07.568] GATT discoverServices() -> true
+[11:24:07.574] GATT onServicesDiscovered status=0
+[11:24:07.575] GATT services count=8
+[11:24:07.575]   svc=00001800-0000-1000-8000-00805f9b34fb chars=[00002a00-0000-1000-8000-00805f9b34fb(p=2), 00002a01-0000-1000-8000-00805f9b34fb(p=2), 00002a04-0000-1000-8000-00805f9b34fb(p=2)]
+[11:24:07.575]   svc=00001801-0000-1000-8000-00805f9b34fb chars=[00002a05-0000-1000-8000-00805f9b34fb(p=32)]
+[11:24:07.575]   svc=0000180a-0000-1000-8000-00805f9b34fb chars=[00002a29-0000-1000-8000-00805f9b34fb(p=2), 00002a24-0000-1000-8000-00805f9b34fb(p=2)]
+[11:24:07.575]   svc=0000180f-0000-1000-8000-00805f9b34fb chars=[00002a19-0000-1000-8000-00805f9b34fb(p=18)]
+[11:24:07.575]   svc=00001812-0000-1000-8000-00805f9b34fb chars=[00002a4e-0000-1000-8000-00805f9b34fb(p=6), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=14), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4d-0000-1000-8000-00805f9b34fb(p=26), 00002a4b-0000-1000-8000-00805f9b34fb(p=2), 00002a33-0000-1000-8000-00805f9b34fb(p=26), 00002a4a-0000-1000-8000-00805f9b34fb(p=2), 00002a4c-0000-1000-8000-00805f9b34fb(p=4)]
+[11:24:07.575]   svc=0000ae40-0000-1000-8000-00805f9b34fb chars=[0000ae41-0000-1000-8000-00805f9b34fb(p=4), 0000ae42-0000-1000-8000-00805f9b34fb(p=16)]
+[11:24:07.575]   svc=03b80e5a-ede8-4b33-a751-6ce34ec4c700 chars=[7772e5db-3868-4112-a1a9-f2669d106bf3(p=22)]
+[11:24:07.575]   svc=0000ae00-0000-1000-8000-00805f9b34fb chars=[0000ae01-0000-1000-8000-00805f9b34fb(p=4), 0000ae02-0000-1000-8000-00805f9b34fb(p=16)]
+[11:24:07.576] setCharacteristicNotification(7772E5DB, true) -> true
+[11:24:07.577] writeDescriptor(CCCD, NOTIFY) -> true
+[11:24:07.660] GATT onDescriptorWrite uuid=00002902-0000-1000-8000-00805f9b34fb status=0
+[11:24:07.661] READY [GATT] connected=FootCtrlPlus | proc=1 jniRx=0 bad=0 noProc=0 enq=0 drain=0 audioBlks=191
+[11:24:18.837] BLE MIDI input enabled=false
+[11:24:19.651] BLE MIDI input enabled=true
+[11:24:20.260] BLE scan started (LOW_LATENCY)
+[11:24:52.244] BLE scan started (LOW_LATENCY)

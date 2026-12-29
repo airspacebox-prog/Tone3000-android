@@ -63,10 +63,10 @@ index 73f425f..d11a446 100644
  </manifest>
 diff --git a/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java b/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java
 new file mode 100644
-index 0000000..8e65ccd
+index 0000000..8a483e9
 --- /dev/null
 +++ b/android/app/src/main/java/com/TONE3000/TONE3000/BleMidiBridge.java
-@@ -0,0 +1,1640 @@
+@@ -0,0 +1,2054 @@
 +package com.TONE3000.TONE3000;
 +
 +import android.Manifest;
@@ -119,6 +119,7 @@ index 0000000..8e65ccd
 +import android.widget.Toast;
 +
 +import java.lang.ref.WeakReference;
++import java.lang.reflect.Method;
 +import java.text.SimpleDateFormat;
 +import java.util.ArrayDeque;
 +import java.util.ArrayList;
@@ -129,33 +130,59 @@ index 0000000..8e65ccd
 +import java.util.List;
 +import java.util.Locale;
 +import java.util.Map;
-+import java.util.Set;
 +import java.util.UUID;
 +import java.util.concurrent.atomic.AtomicLong;
 +
 +/**
 + * Native Android Bluetooth LE MIDI bridge for TONE3000.
 + *
-+ * Connects directly via BluetoothGatt (TRANSPORT_LE, NO createBond) to the
-+ * standard BLE MIDI Service (03B80E5A-...) and Data I/O Characteristic
-+ * (7772E5DB-...), explicitly enabling CCCD (0x2902) notifications so pedals
-+ * like M-VAVE Chocolate Plus work reliably on Android 12+ phones (Samsung
-+ * Note 10, Razer Edge, etc.) even when HID 0x1812 is also advertised and
-+ * system BluetoothMidiService fails to subscribe.
++ * Connects directly via BluetoothGatt (TRANSPORT_LE, NO createBond) using the
++ * BLE-MIDI 1.0 handshake sequence so Android 12+ phones (Samsung Note 10,
++ * Razer Edge, S23 Ultra, Lenovo Tab, etc.) negotiate cleanly even when a pedal
++ * such as M-VAVE Chocolate Plus also advertises HID 0x1812:
++ *   1. Close previous GATT (with short cooldown) & refresh GATT cache.
++ *   2. Wait briefly after STATE_CONNECTED, then requestMtu(247).
++ *   3. discoverServices() (fresh discovery, not stale cache).
++ *   4. Initial readCharacteristic(7772E5DB) (per BLE-MIDI 1.0 spec).
++ *   5. setCharacteristicNotification(7772E5DB, true) + write CCCD 0x2902.
++ *   6. readDescriptor(CCCD) to verify subscription on the peripheral.
++ *   7. requestConnectionPriority(CONNECTION_PRIORITY_HIGH) after subscribe.
 + *
-+ * Falls back to MidiManager.openBluetoothDevice() only if a device does not
-+ * expose the standard BLE MIDI GATT service.
++ * Also supports switching to / falling back to MidiManager.openBluetoothDevice()
++ * directly from the Bluetooth MIDI dialog for instant A/B testing on any device.
 + */
 +public final class BleMidiBridge {
 +    private static final String TAG = "TONE3000_BLEMIDI";
 +    private static final String PREFS = "tone3000_ble_midi";
 +    private static final String KEY_LAST_ADDR = "last_device_address";
 +    private static final String KEY_LAST_NAME = "last_device_name";
++    private static final String KEY_CONN_MODE = "connection_mode";
++    private static final String MODE_GATT = "gatt";
++    private static final String MODE_MIDIMGR = "midimgr";
++
 +    private static final int REQ_BLE_PERMISSIONS = 42031;
 +    private static final long SCAN_TIMEOUT_MS = 15000L;
-+    private static final long CONNECT_TIMEOUT_MS = 12000L;
++    private static final long CONNECT_TIMEOUT_MS = 15000L;
++    private static final long RECONNECT_COOLDOWN_MS = 220L;
++    private static final long GATT_SETTLE_DELAY_MS = 350L;
++    private static final long MTU_TIMEOUT_MS = 1500L;
++    private static final long CHAR_READ_TIMEOUT_MS = 1200L;
++    private static final long CCCD_READ_TIMEOUT_MS = 800L;
++    private static final long TRANSIENT_RETRY_DELAY_MS = 650L;
 +    private static final long DIAG_REFRESH_MS = 500L;
-+    private static final int MAX_LOG_LINES = 140;
++    private static final int REQUESTED_MTU = 247;
++    private static final int MAX_LOG_LINES = 160;
++
++    // Handshake steps for direct BluetoothGatt
++    private static final int STEP_NONE = 0;
++    private static final int STEP_CONNECTING = 1;
++    private static final int STEP_SETTLE = 2;
++    private static final int STEP_MTU = 3;
++    private static final int STEP_DISCOVER = 4;
++    private static final int STEP_READ_CHAR = 5;
++    private static final int STEP_WRITE_CCCD = 6;
++    private static final int STEP_READ_CCCD = 7;
++    private static final int STEP_READY = 8;
 +
 +    private static final UUID MIDI_SERVICE_UUID =
 +            UUID.fromString("03B80E5A-EDE8-4B33-A751-6CE34EC4C700");
@@ -178,6 +205,7 @@ index 0000000..8e65ccd
 +    private static ScanCallback activeScanCallback = null;
 +    private static Runnable scanStopRunnable = null;
 +    private static Runnable connectTimeoutRunnable = null;
++    private static Runnable stepRunnable = null;
 +    private static Runnable diagRefreshRunnable = null;
 +    private static MidiManager registeredMidiManager = null;
 +    private static MidiManager.DeviceCallback midiDeviceCallback = null;
@@ -187,19 +215,26 @@ index 0000000..8e65ccd
 +    private static TextView diagCountersLabel = null;
 +    private static TextView diagLogView = null;
 +    private static ScrollView diagScrollView = null;
++    private static Button modeToggleBtn = null;
 +    private static ArrayAdapter<BleEntry> listAdapter = null;
 +    private static final Map<String, BleEntry> foundDevices = new LinkedHashMap<>();
 +    private static final List<BleEntry> displayedDevices = new ArrayList<>();
 +
 +    // Direct GATT state
 +    private static BluetoothGatt activeGatt = null;
++    private static BluetoothGattCharacteristic activeMidiChar = null;
 +    private static BluetoothDevice pendingDevice = null;
 +    private static String pendingName = "";
 +    private static String pendingAddr = "";
 +    private static boolean pendingSilent = false;
 +    private static int gattGeneration = 0;
++    private static int handshakeStep = STEP_NONE;
++    private static int transientRetryCount = 0;
++    private static long lastGattCloseMs = 0L;
++    private static String preferredMode = MODE_GATT;
++    private static boolean modeLoadedFromPrefs = false;
 +
-+    // Fallback MidiManager state
++    // Fallback / selectable MidiManager state
 +    private static MidiDevice openMidiDevice = null;
 +    private static int openMidiDeviceId = -1;
 +    private static final List<MidiOutputPort> openOutputPorts = new ArrayList<>();
@@ -209,6 +244,7 @@ index 0000000..8e65ccd
 +    private static volatile boolean connecting = false;
 +    private static volatile String connectedName = "";
 +    private static volatile String connectedAddress = "";
++    private static volatile String activeModeLabel = "";
 +    private static boolean pendingOpenAfterPermission = false;
 +    private static boolean triedAutoReconnect = false;
 +
@@ -227,6 +263,38 @@ index 0000000..8e65ccd
 +    private static native String nativeGetDiagnostics();
 +
 +    private BleMidiBridge() {}
++
++    private static void ensureModeLoaded(Context ctx) {
++        if (modeLoadedFromPrefs || ctx == null) return;
++        modeLoadedFromPrefs = true;
++        try {
++            SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++            String m = prefs.getString(KEY_CONN_MODE, MODE_GATT);
++            preferredMode = MODE_MIDIMGR.equals(m) ? MODE_MIDIMGR : MODE_GATT;
++        } catch (Throwable ignored) {
++            preferredMode = MODE_GATT;
++        }
++    }
++
++    private static void savePreferredMode(Context ctx, String mode) {
++        preferredMode = MODE_MIDIMGR.equals(mode) ? MODE_MIDIMGR : MODE_GATT;
++        modeLoadedFromPrefs = true;
++        if (ctx != null) {
++            try {
++                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++                        .edit()
++                        .putString(KEY_CONN_MODE, preferredMode)
++                        .apply();
++            } catch (Throwable ignored) {}
++        }
++        if (modeToggleBtn != null) {
++            modeToggleBtn.setText(modeButtonLabel());
++        }
++    }
++
++    private static String modeButtonLabel() {
++        return MODE_MIDIMGR.equals(preferredMode) ? "Mode: MidiMgr" : "Mode: GATT";
++    }
 +
 +    private static void addLog(String msg) {
 +        Log.i(TAG, msg);
@@ -249,7 +317,9 @@ index 0000000..8e65ccd
 +
 +    private static String buildFullLogText() {
 +        StringBuilder sb = new StringBuilder();
-+        sb.append("Counters: rxPkts=").append(rxPacketCount.get())
++        sb.append("Mode: ").append(preferredMode)
++          .append(" | Active: ").append(activeModeLabel.isEmpty() ? "-" : activeModeLabel)
++          .append(" | Counters: rxPkts=").append(rxPacketCount.get())
 +          .append(" rxBytes=").append(rxByteCount.get())
 +          .append(" parsed=").append(parsedMsgCount.get())
 +          .append(" enabled=").append(enabled)
@@ -382,7 +452,6 @@ index 0000000..8e65ccd
 +
 +        synchronized void feedPacket(byte[] pkt) {
 +            if (pkt == null || pkt.length < 2) return;
-+            // Byte 0 is the BLE-MIDI header byte (10xxxxxx).
 +            boolean afterTimestamp = false;
 +
 +            for (int i = 1; i < pkt.length; ++i) {
@@ -394,10 +463,8 @@ index 0000000..8e65ccd
 +                            inSysEx = false;
 +                            afterTimestamp = false;
 +                        } else if (!afterTimestamp) {
-+                            // Timestamp byte before 0xF7 or interleaved RT byte.
 +                            afterTimestamp = true;
 +                        } else if (b < 0xF8) {
-+                            // Aborted SysEx and started a new status byte.
 +                            inSysEx = false;
 +                            handleStatusByte(b);
 +                            afterTimestamp = false;
@@ -412,17 +479,14 @@ index 0000000..8e65ccd
 +
 +                if ((b & 0x80) != 0) {
 +                    if (have == 0 && !afterTimestamp) {
-+                        // Between MIDI messages in a BLE-MIDI packet, bit7=1 is a Timestamp byte.
 +                        afterTimestamp = true;
 +                        continue;
 +                    }
-+                    // After a timestamp byte (or mid-message real-time/recovery), this is a MIDI status byte.
 +                    handleStatusByte(b);
 +                    afterTimestamp = false;
 +                    continue;
 +                }
 +
-+                // Data byte (0x00..0x7F)
 +                afterTimestamp = false;
 +                if (runningStatus == 0 || needed == 0) {
 +                    continue;
@@ -441,10 +505,7 @@ index 0000000..8e65ccd
 +        }
 +
 +        private void handleStatusByte(int b) {
-+            if (b >= 0xF8) {
-+                // System Real-Time leaves running status intact.
-+                return;
-+            }
++            if (b >= 0xF8) return;
 +            if (b == 0xF0) {
 +                inSysEx = true;
 +                runningStatus = 0;
@@ -468,7 +529,7 @@ index 0000000..8e65ccd
 +    }
 +
 +    /**
-+     * Plain MIDI 1.0 byte-stream framer (used when falling back to Android MidiManager).
++     * Plain MIDI 1.0 byte-stream framer (used in MidiManager mode).
 +     */
 +    private static final class MidiFramer {
 +        private int runningStatus = 0;
@@ -540,12 +601,14 @@ index 0000000..8e65ccd
 +
 +    public static void register(Activity activity) {
 +        activityRef = new WeakReference<>(activity);
++        ensureModeLoaded(activity);
 +        ensureMidiDeviceCallback(activity);
-+        addLog("Bridge registered (Direct BLE GATT + MidiManager fallback)");
++        addLog("Bridge registered (prefMode=" + preferredMode + ", GATT cache refresh + MTU + char read + CCCD verify)");
 +    }
 +
 +    public static void onResume(Activity activity) {
 +        activityRef = new WeakReference<>(activity);
++        ensureModeLoaded(activity);
 +        ensureMidiDeviceCallback(activity);
 +        if (!triedAutoReconnect && !connected && !connecting) {
 +            triedAutoReconnect = true;
@@ -565,6 +628,7 @@ index 0000000..8e65ccd
 +    public static void onDestroy(Activity activity) {
 +        stopScan();
 +        cancelConnectTimeout();
++        cancelStepTimer();
 +        stopDiagRefresh();
 +        dismissDialog();
 +        if (activity != null && activity.isFinishing()) {
@@ -623,6 +687,7 @@ index 0000000..8e65ccd
 +        mainHandler.post(() -> {
 +            Activity act = activityRef.get();
 +            if (act == null || act.isFinishing() || act.isDestroyed()) return;
++            ensureModeLoaded(act);
 +
 +            if (!hasBlePermissions(act)) {
 +                addLog("Requesting BLE permissions...");
@@ -670,10 +735,16 @@ index 0000000..8e65ccd
 +            if (mm == null) return;
 +            MidiManager.DeviceCallback cb = new MidiManager.DeviceCallback() {
 +                @Override
++                public void onDeviceAdded(MidiDeviceInfo device) {
++                    if (device == null) return;
++                    addLog("MidiManager.onDeviceAdded: " + describeDeviceInfo(device));
++                }
++
++                @Override
 +                public void onDeviceRemoved(MidiDeviceInfo device) {
 +                    if (device == null) return;
 +                    if (openMidiDevice != null && openMidiDeviceId >= 0 && device.getId() == openMidiDeviceId) {
-+                        addLog("Fallback MidiDevice removed: id=" + device.getId());
++                        addLog("MidiDevice removed: id=" + device.getId());
 +                        disconnectInternal(false);
 +                        refreshListUi();
 +                    }
@@ -744,6 +815,7 @@ index 0000000..8e65ccd
 +    private static void trySilentReconnect(Activity act) {
 +        if (act == null || !hasBlePermissions(act)) return;
 +        try {
++            ensureModeLoaded(act);
 +            SharedPreferences prefs = act.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
 +            String lastAddr = prefs.getString(KEY_LAST_ADDR, "");
 +            if (lastAddr == null || lastAddr.isEmpty()) return;
@@ -753,10 +825,19 @@ index 0000000..8e65ccd
 +            BluetoothDevice device = adapter.getRemoteDevice(lastAddr);
 +            if (device == null) return;
 +            String savedName = prefs.getString(KEY_LAST_NAME, "");
-+            addLog("Silent GATT reconnect to " + savedName + " (" + lastAddr + ")");
-+            connectViaGattInternal(act, device, savedName, lastAddr, /*silent=*/true);
++            addLog("Silent reconnect [" + preferredMode + "] to " + savedName + " (" + lastAddr + ")");
++            connectUsingPreferredMode(act, device, savedName, lastAddr, /*silent=*/true);
 +        } catch (Throwable t) {
 +            addLog("Silent reconnect skipped: " + t.getMessage());
++        }
++    }
++
++    private static void connectUsingPreferredMode(Activity act, BluetoothDevice device,
++                                                  String name, String addr, boolean silent) {
++        if (MODE_MIDIMGR.equals(preferredMode)) {
++            connectViaMidiManagerDirect(act, device, name, addr, silent);
++        } else {
++            connectViaGattInternal(act, device, name, addr, silent, /*retryAttempt=*/0);
 +        }
 +    }
 +
@@ -790,21 +871,13 @@ index 0000000..8e65ccd
 +            foundDevices.clear();
 +            displayedDevices.clear();
 +        }
-+
-+        try {
-+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
-+            if (bonded != null) {
-+                for (BluetoothDevice d : bonded) {
-+                    String addr = d.getAddress();
-+                    if (addr == null || addr.isEmpty()) continue;
-+                    String name = safeDeviceName(d);
-+                    synchronized (stateLock) {
-+                        foundDevices.put(addr, new BleEntry(d, addr, name, false, true, -999));
-+                    }
-+                }
++        // Only show live BLE scan hits (avoid stale bonded random MACs causing status=147).
++        if (connected && !connectedAddress.isEmpty() && pendingDevice != null) {
++            synchronized (stateLock) {
++                foundDevices.put(connectedAddress, new BleEntry(
++                        pendingDevice, connectedAddress, connectedName, true,
++                        safeBondState(pendingDevice) == BluetoothDevice.BOND_BONDED, -999));
 +            }
-+        } catch (SecurityException se) {
-+            addLog("WARN bonded list security err: " + se.getMessage());
 +        }
 +
 +        LinearLayout root = new LinearLayout(act);
@@ -817,8 +890,8 @@ index 0000000..8e65ccd
 +        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
 +        status.setPadding(0, 0, 0, dp(act, 6));
 +        status.setText(connected
-+                ? ("Connected: " + connectedName + " — press a pedal to inspect RX counters/logs below.")
-+                : "Scanning for BLE MIDI pedals (Direct GATT BLE MIDI, no pairing needed)...");
++                ? ("Connected (" + activeModeLabel + "): " + connectedName + " — press a pedal to inspect RX/logs below.")
++                : "Scanning for live BLE MIDI pedals (no system pairing needed)...");
 +        root.addView(status);
 +        statusLabel = status;
 +
@@ -851,7 +924,7 @@ index 0000000..8e65ccd
 +                BleEntry entry = getItem(position);
 +                if (entry != null) {
 +                    boolean isThisConnected = connected && entry.address.equals(connectedAddress);
-+                    String prefix = isThisConnected ? "● " : (entry.hasMidiUuid ? "★ " : "");
++                    String prefix = isThisConnected ? "\u25cf " : (entry.hasMidiUuid ? "\u2605 " : "");
 +                    title.setText(prefix + entry.displayTitle());
 +                    title.setTextColor(isThisConnected
 +                            ? Color.parseColor("#4ADE80")
@@ -860,12 +933,11 @@ index 0000000..8e65ccd
 +                                : Color.parseColor("#D0D4DC")));
 +
 +                    StringBuilder sub = new StringBuilder(entry.address);
-+                    if (isThisConnected) sub.append("  ·  Connected (tap to disconnect)");
-+                    else if (entry.hasMidiUuid) sub.append("  ·  BLE MIDI");
-+                    else if (entry.looksLikeMidiPedal()) sub.append("  ·  MIDI Pedal");
-+                    else if (entry.bonded) sub.append("  ·  Paired");
-+                    else sub.append("  ·  BLE");
-+                    if (entry.rssi > -200) sub.append("  ·  ").append(entry.rssi).append(" dBm");
++                    if (isThisConnected) sub.append("  \u00b7  Connected (").append(activeModeLabel).append(")");
++                    else if (entry.hasMidiUuid) sub.append("  \u00b7  BLE MIDI");
++                    else sub.append("  \u00b7  BLE");
++                    if (entry.bonded) sub.append("  \u00b7  OS Paired");
++                    if (entry.rssi > -200) sub.append("  \u00b7  ").append(entry.rssi).append(" dBm");
 +                    subtitle.setText(sub.toString());
 +                    subtitle.setTextColor(isThisConnected
 +                            ? Color.parseColor("#86EFAC")
@@ -877,7 +949,7 @@ index 0000000..8e65ccd
 +        listAdapter = adapterUi;
 +        listView.setAdapter(adapterUi);
 +        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-+                ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 140));
++                ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 136));
 +        root.addView(listView, lp);
 +
 +        LinearLayout diagHeader = new LinearLayout(act);
@@ -894,11 +966,33 @@ index 0000000..8e65ccd
 +        diagHeader.addView(counters, countersLp);
 +        diagCountersLabel = counters;
 +
++        Button modeBtn = new Button(act);
++        modeBtn.setText(modeButtonLabel());
++        modeBtn.setAllCaps(false);
++        modeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
++        modeBtn.setPadding(dp(act, 8), dp(act, 2), dp(act, 8), dp(act, 2));
++        modeBtn.setOnClickListener(v -> {
++            String nextMode = MODE_GATT.equals(preferredMode) ? MODE_MIDIMGR : MODE_GATT;
++            savePreferredMode(act, nextMode);
++            addLog("Switched connection mode -> " + nextMode);
++            if (pendingDevice != null && (connected || connecting)) {
++                BluetoothDevice dev = pendingDevice;
++                String name = pendingName;
++                String addr = pendingAddr;
++                if (statusLabel != null) {
++                    statusLabel.setText("Reconnecting via " + nextMode + " to " + name + "...");
++                }
++                connectUsingPreferredMode(act, dev, name, addr, /*silent=*/false);
++            }
++        });
++        diagHeader.addView(modeBtn);
++        modeToggleBtn = modeBtn;
++
 +        Button copyBtn = new Button(act);
 +        copyBtn.setText("Copy Log");
 +        copyBtn.setAllCaps(false);
-+        copyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-+        copyBtn.setPadding(dp(act, 10), dp(act, 2), dp(act, 10), dp(act, 2));
++        copyBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
++        copyBtn.setPadding(dp(act, 8), dp(act, 2), dp(act, 8), dp(act, 2));
 +        copyBtn.setOnClickListener(v -> {
 +            try {
 +                ClipboardManager cm = (ClipboardManager) act.getSystemService(Context.CLIPBOARD_SERVICE);
@@ -925,7 +1019,7 @@ index 0000000..8e65ccd
 +        diagScrollView = scroll;
 +        diagLogView = logView;
 +        LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
-+                ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 120));
++                ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 128));
 +        root.addView(scroll, logLp);
 +
 +        listView.setOnItemClickListener((parent, view, position, id) -> {
@@ -942,11 +1036,15 @@ index 0000000..8e65ccd
 +                refreshListUi();
 +                return;
 +            }
++            if (connecting && entry.address.equals(pendingAddr)) {
++                addLog("Ignoring duplicate tap while connecting to " + entry.address);
++                return;
++            }
 +            stopScan();
 +            if (statusLabel != null) {
-+                statusLabel.setText("Connecting via BLE GATT to " + entry.displayTitle() + "...");
++                statusLabel.setText("Connecting (" + preferredMode + ") to " + entry.displayTitle() + "...");
 +            }
-+            connectViaGattInternal(act, entry.device, entry.displayTitle(), entry.address, /*silent=*/false);
++            connectUsingPreferredMode(act, entry.device, entry.displayTitle(), entry.address, /*silent=*/false);
 +        });
 +
 +        AlertDialog.Builder builder = new AlertDialog.Builder(
@@ -973,6 +1071,7 @@ index 0000000..8e65ccd
 +                diagCountersLabel = null;
 +                diagLogView = null;
 +                diagScrollView = null;
++                modeToggleBtn = null;
 +                listAdapter = null;
 +            }
 +        });
@@ -1016,8 +1115,8 @@ index 0000000..8e65ccd
 +        if (diagCountersLabel != null) {
 +            final String counterText =
 +                    "RX:" + rxPacketCount.get()
-+                    + " (" + rxByteCount.get() + "B)"
-+                    + " | Parsed:" + parsedMsgCount.get()
++                    + "(" + rxByteCount.get() + "B)"
++                    + " P:" + parsedMsgCount.get()
 +                    + " | " + queryNativeDiag();
 +            if (!counterText.equals(lastRenderedCounters)) {
 +                lastRenderedCounters = counterText;
@@ -1092,12 +1191,12 @@ index 0000000..8e65ccd
 +            activeScanner = scanner;
 +            activeScanCallback = cb;
 +            addLog("BLE scan started (LOW_LATENCY)");
-+            if (statusLabel != null) {
-+                statusLabel.setText("Scanning for BLE MIDI pedals... tap your device when it appears.");
++            if (statusLabel != null && !connecting) {
++                statusLabel.setText("Scanning for live BLE MIDI pedals... tap your device when it appears.");
 +            }
 +            scanStopRunnable = () -> {
 +                stopScan();
-+                if (statusLabel != null && !connecting) {
++                if (statusLabel != null && !connecting && !connected) {
 +                    int count;
 +                    synchronized (stateLock) {
 +                        count = displayedDevices.size();
@@ -1235,6 +1334,19 @@ index 0000000..8e65ccd
 +        }
 +    }
 +
++    private static void cancelStepTimer() {
++        if (stepRunnable != null) {
++            mainHandler.removeCallbacks(stepRunnable);
++            stepRunnable = null;
++        }
++    }
++
++    private static void scheduleStep(long delayMs, Runnable action) {
++        cancelStepTimer();
++        stepRunnable = action;
++        mainHandler.postDelayed(action, delayMs);
++    }
++
 +    private static void dismissDialog() {
 +        stopDiagRefresh();
 +        if (pickerDialog != null) {
@@ -1246,13 +1358,30 @@ index 0000000..8e65ccd
 +            diagCountersLabel = null;
 +            diagLogView = null;
 +            diagScrollView = null;
++            modeToggleBtn = null;
 +            listAdapter = null;
 +        }
 +    }
 +
++    private static boolean refreshDeviceCache(BluetoothGatt gatt) {
++        if (gatt == null) return false;
++        try {
++            Method refresh = gatt.getClass().getMethod("refresh");
++            if (refresh != null) {
++                Object res = refresh.invoke(gatt);
++                return Boolean.TRUE.equals(res);
++            }
++        } catch (Throwable t) {
++            addLog("WARN gatt.refresh unavailable: " + t.getMessage());
++        }
++        return false;
++    }
++
 +    private static void connectViaGattInternal(Activity act, BluetoothDevice device,
-+                                               String fallbackName, String fallbackAddr, boolean silent) {
++                                               String fallbackName, String fallbackAddr,
++                                               boolean silent, int retryAttempt) {
 +        if (act == null || device == null) return;
++        final boolean hadActiveGatt = (activeGatt != null);
 +        disconnectInternal(false);
 +
 +        final String targetAddr = (fallbackAddr != null && !fallbackAddr.isEmpty())
@@ -1267,19 +1396,17 @@ index 0000000..8e65ccd
 +        pendingName = targetName;
 +        pendingAddr = targetAddr;
 +        pendingSilent = silent;
++        transientRetryCount = retryAttempt;
++        handshakeStep = STEP_CONNECTING;
 +        connecting = true;
 +        blePacketDecoder.reset();
 +        rawMidiFramer.reset();
-+
-+        addLog("GATT connect -> " + targetName + " (" + targetAddr
-+                + ") devType=" + safeDeviceType(device)
-+                + " bond=" + safeBondState(device)
-+                + " silent=" + silent);
 +
 +        cancelConnectTimeout();
 +        connectTimeoutRunnable = () -> {
 +            if (gen == gattGeneration && connecting) {
 +                connecting = false;
++                handshakeStep = STEP_NONE;
 +                addLog("GATT connect timeout for " + targetName);
 +                closeActiveGatt();
 +                if (!silent && statusLabel != null) {
@@ -1289,6 +1416,25 @@ index 0000000..8e65ccd
 +        };
 +        mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS);
 +
++        long sinceClose = System.currentTimeMillis() - lastGattCloseMs;
++        long launchDelay = (hadActiveGatt || sinceClose < RECONNECT_COOLDOWN_MS)
++                ? RECONNECT_COOLDOWN_MS
++                : 0L;
++
++        scheduleStep(launchDelay, () -> {
++            if (gen != gattGeneration || !connecting) return;
++            addLog("GATT connect -> " + targetName + " (" + targetAddr
++                    + ") devType=" + safeDeviceType(device)
++                    + " bond=" + safeBondState(device)
++                    + " retry=" + retryAttempt
++                    + " silent=" + silent);
++            startConnectGatt(act, gen, device, targetName, targetAddr, silent, retryAttempt);
++        });
++    }
++
++    private static void startConnectGatt(Activity act, int gen, BluetoothDevice device,
++                                         String targetName, String targetAddr,
++                                         boolean silent, int retryAttempt) {
 +        BluetoothGattCallback gattCb = new BluetoothGattCallback() {
 +            @Override
 +            public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
@@ -1299,36 +1445,53 @@ index 0000000..8e65ccd
 +                    }
 +                    addLog("GATT onConnectionStateChange status=" + status + " newState=" + newState);
 +                    if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-+                        try {
-+                            gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-+                        } catch (Throwable ignored) {}
-+                        try {
-+                            boolean disc = gatt.discoverServices();
-+                            addLog("GATT discoverServices() -> " + disc);
-+                            if (!disc) {
-+                                fallbackToMidiManager(act, gen, gatt, "discoverServices failed");
-+                            }
-+                        } catch (SecurityException se) {
-+                            addLog("ERR discoverServices security: " + se.getMessage());
-+                            finishConnectError(act, silent, "Bluetooth connect permission denied.");
-+                        }
++                        boolean refreshed = refreshDeviceCache(gatt);
++                        addLog("GATT cache refresh() -> " + refreshed);
++                        handshakeStep = STEP_SETTLE;
++                        scheduleStep(GATT_SETTLE_DELAY_MS, () -> {
++                            if (gen != gattGeneration || gatt != activeGatt) return;
++                            beginMtuStep(act, gen, gatt);
++                        });
 +                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
++                        cancelStepTimer();
 +                        cancelConnectTimeout();
 +                        connecting = false;
 +                        final boolean wasConn = connected;
++                        handshakeStep = STEP_NONE;
 +                        closeActiveGatt();
 +                        if (wasConn) {
 +                            connected = false;
 +                            connectedName = "";
 +                            connectedAddress = "";
++                            activeModeLabel = "";
 +                            notifyConnectionChanged();
 +                            refreshListUi();
++                        } else if ((status == 133 || status == 147) && retryAttempt == 0) {
++                            addLog("Transient GATT status=" + status + ", auto-retrying once...");
++                            connecting = true;
++                            scheduleStep(TRANSIENT_RETRY_DELAY_MS, () -> {
++                                if (gen == gattGeneration) {
++                                    connectViaGattInternal(act, device, targetName, targetAddr, silent, 1);
++                                }
++                            });
++                            return;
 +                        }
 +                        if (!silent && statusLabel != null) {
 +                            statusLabel.setText(wasConn
 +                                    ? "Disconnected from " + targetName + "."
-+                                    : "GATT connect failed (status " + status + "). Tap device to retry.");
++                                    : "GATT connect failed (status " + status + "). Tap device to retry or toggle Mode.");
 +                        }
++                    }
++                });
++            }
++
++            @Override
++            public void onMtuChanged(BluetoothGatt gatt, int mtu, int status) {
++                mainHandler.post(() -> {
++                    if (gen != gattGeneration || gatt != activeGatt) return;
++                    addLog("GATT onMtuChanged mtu=" + mtu + " status=" + status);
++                    if (handshakeStep == STEP_MTU) {
++                        beginDiscoverStep(act, gen, gatt);
 +                    }
 +                });
 +            }
@@ -1337,6 +1500,7 @@ index 0000000..8e65ccd
 +            public void onServicesDiscovered(BluetoothGatt gatt, int status) {
 +                mainHandler.post(() -> {
 +                    if (gen != gattGeneration || gatt != activeGatt) return;
++                    cancelStepTimer();
 +                    addLog("GATT onServicesDiscovered status=" + status);
 +                    if (status != BluetoothGatt.GATT_SUCCESS) {
 +                        fallbackToMidiManager(act, gen, gatt, "onServicesDiscovered status=" + status);
@@ -1371,52 +1535,73 @@ index 0000000..8e65ccd
 +                        return;
 +                    }
 +
-+                    boolean notifOk = false;
-+                    try {
-+                        notifOk = gatt.setCharacteristicNotification(midiChar, true);
-+                    } catch (SecurityException se) {
-+                        addLog("ERR setCharacteristicNotification security: " + se.getMessage());
-+                    }
-+                    addLog("setCharacteristicNotification(7772E5DB, true) -> " + notifOk);
-+
-+                    BluetoothGattDescriptor cccd = midiChar.getDescriptor(CCCD_UUID);
-+                    if (cccd == null) {
-+                        addLog("WARN CCCD 0x2902 not found on 7772E5DB; marking connected=" + notifOk);
-+                        if (notifOk) {
-+                            markConnected(act, targetName, targetAddr, "GATT(no-CCCD)", silent);
-+                        } else {
-+                            fallbackToMidiManager(act, gen, gatt, "No CCCD & notification false");
++                    activeMidiChar = midiChar;
++                    List<BluetoothGattDescriptor> descs = midiChar.getDescriptors();
++                    StringBuilder descInfo = new StringBuilder();
++                    if (descs != null) {
++                        for (BluetoothGattDescriptor d : descs) {
++                            if (d == null) continue;
++                            if (descInfo.length() > 0) descInfo.append(", ");
++                            descInfo.append(d.getUuid().toString())
++                                    .append("(perm=").append(d.getPermissions()).append(')');
 +                        }
-+                        return;
 +                    }
++                    addLog("MIDI char descriptors=[" + descInfo + "]");
 +
-+                    final int charProps = midiChar.getProperties();
-+                    final boolean useIndicate = (charProps & BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
-+                            && (charProps & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
-+                    final byte[] cccdVal = useIndicate
-+                            ? BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-+                            : BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
-+                    boolean writeStarted = writeCccdEnable(gatt, cccd, cccdVal);
-+                    addLog("writeDescriptor(CCCD, " + (useIndicate ? "INDICATE" : "NOTIFY") + ") -> " + writeStarted);
-+                    if (!writeStarted) {
-+                        fallbackToMidiManager(act, gen, gatt, "writeDescriptor returned false");
++                    if ((midiChar.getProperties() & BluetoothGattCharacteristic.PROPERTY_READ) != 0) {
++                        beginCharReadStep(act, gen, gatt, midiChar, targetName, targetAddr, silent);
++                    } else {
++                        beginCccdWriteStep(act, gen, gatt, midiChar, targetName, targetAddr, silent);
 +                    }
 +                });
++            }
++
++            @Override
++            @SuppressWarnings("deprecation")
++            public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic ch, int status) {
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return;
++                final byte[] val = ch != null ? ch.getValue() : null;
++                mainHandler.post(() -> handleCharReadResult(act, gen, gatt, ch, val, status, targetName, targetAddr, silent));
++            }
++
++            @Override
++            public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic ch,
++                                             byte[] value, int status) {
++                mainHandler.post(() -> handleCharReadResult(act, gen, gatt, ch, value, status, targetName, targetAddr, silent));
 +            }
 +
 +            @Override
 +            public void onDescriptorWrite(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
 +                mainHandler.post(() -> {
 +                    if (gen != gattGeneration || gatt != activeGatt) return;
++                    cancelStepTimer();
 +                    addLog("GATT onDescriptorWrite uuid="
 +                            + (descriptor != null ? descriptor.getUuid() : "null")
 +                            + " status=" + status);
-+                    if (status == BluetoothGatt.GATT_SUCCESS) {
-+                        markConnected(act, targetName, targetAddr, "GATT", silent);
-+                    } else {
++                    if (status != BluetoothGatt.GATT_SUCCESS) {
 +                        fallbackToMidiManager(act, gen, gatt, "CCCD write status=" + status);
++                        return;
++                    }
++                    if (descriptor != null) {
++                        beginCccdReadbackStep(act, gen, gatt, descriptor, targetName, targetAddr, silent);
++                    } else {
++                        finalizeGattConnected(act, gen, gatt, targetName, targetAddr, "GATT", silent);
 +                    }
 +                });
++            }
++
++            @Override
++            @SuppressWarnings("deprecation")
++            public void onDescriptorRead(BluetoothGatt gatt, BluetoothGattDescriptor descriptor, int status) {
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return;
++                final byte[] val = descriptor != null ? descriptor.getValue() : null;
++                mainHandler.post(() -> handleCccdReadResult(act, gen, gatt, descriptor, val, status, targetName, targetAddr, silent));
++            }
++
++            @Override
++            public void onDescriptorRead(BluetoothGatt gatt, BluetoothGattDescriptor descriptor,
++                                         int status, byte[] value) {
++                mainHandler.post(() -> handleCccdReadResult(act, gen, gatt, descriptor, value, status, targetName, targetAddr, silent));
 +            }
 +
 +            @Override
@@ -1446,14 +1631,192 @@ index 0000000..8e65ccd
 +            activeGatt = gatt;
 +        } catch (SecurityException se) {
 +            cancelConnectTimeout();
++            cancelStepTimer();
 +            connecting = false;
++            handshakeStep = STEP_NONE;
 +            addLog("ERR connectGatt security: " + se.getMessage());
 +            finishConnectError(act, silent, "Bluetooth connect permission denied.");
 +        } catch (Throwable t) {
 +            cancelConnectTimeout();
++            cancelStepTimer();
++            handshakeStep = STEP_NONE;
 +            addLog("ERR connectGatt: " + t.getMessage());
 +            fallbackToMidiManager(act, gen, null, "connectGatt threw " + t.getMessage());
 +        }
++    }
++
++    private static void beginMtuStep(Activity act, int gen, BluetoothGatt gatt) {
++        if (gen != gattGeneration || gatt != activeGatt) return;
++        handshakeStep = STEP_MTU;
++        boolean req = false;
++        try {
++            req = gatt.requestMtu(REQUESTED_MTU);
++        } catch (SecurityException se) {
++            addLog("ERR requestMtu security: " + se.getMessage());
++        } catch (Throwable t) {
++            addLog("WARN requestMtu threw: " + t.getMessage());
++        }
++        addLog("GATT requestMtu(" + REQUESTED_MTU + ") -> " + req);
++        if (!req) {
++            beginDiscoverStep(act, gen, gatt);
++            return;
++        }
++        scheduleStep(MTU_TIMEOUT_MS, () -> {
++            if (gen == gattGeneration && gatt == activeGatt && handshakeStep == STEP_MTU) {
++                addLog("WARN onMtuChanged timeout; continuing to discoverServices()");
++                beginDiscoverStep(act, gen, gatt);
++            }
++        });
++    }
++
++    private static void beginDiscoverStep(Activity act, int gen, BluetoothGatt gatt) {
++        if (gen != gattGeneration || gatt != activeGatt) return;
++        cancelStepTimer();
++        handshakeStep = STEP_DISCOVER;
++        try {
++            boolean disc = gatt.discoverServices();
++            addLog("GATT discoverServices() -> " + disc);
++            if (!disc) {
++                fallbackToMidiManager(act, gen, gatt, "discoverServices failed");
++            }
++        } catch (SecurityException se) {
++            addLog("ERR discoverServices security: " + se.getMessage());
++            finishConnectError(act, pendingSilent, "Bluetooth connect permission denied.");
++        }
++    }
++
++    private static void beginCharReadStep(Activity act, int gen, BluetoothGatt gatt,
++                                          BluetoothGattCharacteristic midiChar,
++                                          String targetName, String targetAddr, boolean silent) {
++        if (gen != gattGeneration || gatt != activeGatt) return;
++        handshakeStep = STEP_READ_CHAR;
++        boolean started = false;
++        try {
++            started = gatt.readCharacteristic(midiChar);
++        } catch (SecurityException se) {
++            addLog("ERR readCharacteristic security: " + se.getMessage());
++        } catch (Throwable t) {
++            addLog("WARN readCharacteristic threw: " + t.getMessage());
++        }
++        addLog("GATT readCharacteristic(7772E5DB) -> " + started);
++        if (!started) {
++            beginCccdWriteStep(act, gen, gatt, midiChar, targetName, targetAddr, silent);
++            return;
++        }
++        scheduleStep(CHAR_READ_TIMEOUT_MS, () -> {
++            if (gen == gattGeneration && gatt == activeGatt && handshakeStep == STEP_READ_CHAR) {
++                addLog("WARN onCharacteristicRead timeout; proceeding to CCCD write");
++                beginCccdWriteStep(act, gen, gatt, midiChar, targetName, targetAddr, silent);
++            }
++        });
++    }
++
++    private static void handleCharReadResult(Activity act, int gen, BluetoothGatt gatt,
++                                             BluetoothGattCharacteristic ch, byte[] val, int status,
++                                             String targetName, String targetAddr, boolean silent) {
++        if (gen != gattGeneration || gatt != activeGatt) return;
++        addLog("GATT onCharacteristicRead status=" + status
++                + " len=" + (val != null ? val.length : 0)
++                + " hex=" + bytesToHex(val, 0, val != null ? val.length : 0));
++        if (handshakeStep == STEP_READ_CHAR) {
++            cancelStepTimer();
++            BluetoothGattCharacteristic midiChar = activeMidiChar != null ? activeMidiChar : ch;
++            if (midiChar != null) {
++                beginCccdWriteStep(act, gen, gatt, midiChar, targetName, targetAddr, silent);
++            } else {
++                fallbackToMidiManager(act, gen, gatt, "MIDI char lost after read");
++            }
++        }
++    }
++
++    private static void beginCccdWriteStep(Activity act, int gen, BluetoothGatt gatt,
++                                           BluetoothGattCharacteristic midiChar,
++                                           String targetName, String targetAddr, boolean silent) {
++        if (gen != gattGeneration || gatt != activeGatt) return;
++        cancelStepTimer();
++        handshakeStep = STEP_WRITE_CCCD;
++
++        boolean notifOk = false;
++        try {
++            notifOk = gatt.setCharacteristicNotification(midiChar, true);
++        } catch (SecurityException se) {
++            addLog("ERR setCharacteristicNotification security: " + se.getMessage());
++        }
++        addLog("setCharacteristicNotification(7772E5DB, true) -> " + notifOk);
++
++        BluetoothGattDescriptor cccd = midiChar.getDescriptor(CCCD_UUID);
++        if (cccd == null) {
++            addLog("WARN CCCD 0x2902 not found on 7772E5DB; marking connected=" + notifOk);
++            if (notifOk) {
++                finalizeGattConnected(act, gen, gatt, targetName, targetAddr, "GATT(no-CCCD)", silent);
++            } else {
++                fallbackToMidiManager(act, gen, gatt, "No CCCD & notification false");
++            }
++            return;
++        }
++
++        final int charProps = midiChar.getProperties();
++        final boolean useIndicate = (charProps & BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
++                && (charProps & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
++        final byte[] cccdVal = useIndicate
++                ? BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
++                : BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
++        boolean writeStarted = writeCccdEnable(gatt, cccd, cccdVal);
++        addLog("writeDescriptor(CCCD, " + (useIndicate ? "INDICATE" : "NOTIFY") + ") -> " + writeStarted);
++        if (!writeStarted) {
++            fallbackToMidiManager(act, gen, gatt, "writeDescriptor returned false");
++        }
++    }
++
++    private static void beginCccdReadbackStep(Activity act, int gen, BluetoothGatt gatt,
++                                              BluetoothGattDescriptor cccd,
++                                              String targetName, String targetAddr, boolean silent) {
++        if (gen != gattGeneration || gatt != activeGatt) return;
++        handshakeStep = STEP_READ_CCCD;
++        boolean started = false;
++        try {
++            started = gatt.readDescriptor(cccd);
++        } catch (Throwable t) {
++            addLog("WARN readDescriptor(CCCD) threw: " + t.getMessage());
++        }
++        addLog("GATT readDescriptor(CCCD) -> " + started);
++        if (!started) {
++            finalizeGattConnected(act, gen, gatt, targetName, targetAddr, "GATT", silent);
++            return;
++        }
++        scheduleStep(CCCD_READ_TIMEOUT_MS, () -> {
++            if (gen == gattGeneration && gatt == activeGatt && handshakeStep == STEP_READ_CCCD) {
++                addLog("WARN onDescriptorRead timeout; finalizing GATT connection");
++                finalizeGattConnected(act, gen, gatt, targetName, targetAddr, "GATT", silent);
++            }
++        });
++    }
++
++    private static void handleCccdReadResult(Activity act, int gen, BluetoothGatt gatt,
++                                             BluetoothGattDescriptor descriptor, byte[] val, int status,
++                                             String targetName, String targetAddr, boolean silent) {
++        if (gen != gattGeneration || gatt != activeGatt) return;
++        addLog("GATT onDescriptorRead status=" + status
++                + " hex=" + bytesToHex(val, 0, val != null ? val.length : 0));
++        if (handshakeStep == STEP_READ_CCCD) {
++            cancelStepTimer();
++            finalizeGattConnected(act, gen, gatt, targetName, targetAddr, "GATT", silent);
++        }
++    }
++
++    private static void finalizeGattConnected(Activity act, int gen, BluetoothGatt gatt,
++                                              String targetName, String targetAddr,
++                                              String mode, boolean silent) {
++        if (gen != gattGeneration || gatt != activeGatt) return;
++        handshakeStep = STEP_READY;
++        boolean prioOk = false;
++        try {
++            prioOk = gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
++        } catch (Throwable t) {
++            addLog("WARN requestConnectionPriority threw: " + t.getMessage());
++        }
++        addLog("GATT requestConnectionPriority(HIGH) -> " + prioOk);
++        markConnected(act, targetName, targetAddr, mode, silent);
 +    }
 +
 +    @SuppressWarnings("deprecation")
@@ -1488,12 +1851,15 @@ index 0000000..8e65ccd
 +
 +    private static void fallbackToMidiManager(Activity act, int gen, BluetoothGatt oldGatt, String reason) {
 +        if (gen != gattGeneration) return;
++        cancelStepTimer();
++        handshakeStep = STEP_NONE;
 +        addLog("GATT fallback -> MidiManager (" + reason + ")");
 +        if (oldGatt == activeGatt) {
 +            closeActiveGatt();
 +        } else if (oldGatt != null) {
 +            try { oldGatt.disconnect(); } catch (Throwable ignored) {}
 +            try { oldGatt.close(); } catch (Throwable ignored) {}
++            lastGattCloseMs = System.currentTimeMillis();
 +        }
 +        if (pendingDevice != null) {
 +            openViaMidiManagerInternal(act, pendingDevice, pendingName, pendingAddr, pendingSilent);
@@ -1501,6 +1867,45 @@ index 0000000..8e65ccd
 +            cancelConnectTimeout();
 +            connecting = false;
 +        }
++    }
++
++    private static void connectViaMidiManagerDirect(Activity act, BluetoothDevice device,
++                                                    String fallbackName, String fallbackAddr,
++                                                    boolean silent) {
++        if (act == null || device == null) return;
++        disconnectInternal(false);
++
++        final String targetAddr = (fallbackAddr != null && !fallbackAddr.isEmpty())
++                ? fallbackAddr
++                : device.getAddress();
++        final String targetName = (fallbackName != null && !fallbackName.isEmpty())
++                ? fallbackName
++                : (!safeDeviceName(device).isEmpty() ? safeDeviceName(device) : targetAddr);
++
++        pendingDevice = device;
++        pendingName = targetName;
++        pendingAddr = targetAddr;
++        pendingSilent = silent;
++        connecting = true;
++        rawMidiFramer.reset();
++        blePacketDecoder.reset();
++
++        cancelConnectTimeout();
++        connectTimeoutRunnable = () -> {
++            if (connecting) {
++                connecting = false;
++                addLog("MidiManager open timeout for " + targetName);
++                if (!silent && statusLabel != null) {
++                    statusLabel.setText("Connection timed out for " + targetName + ". Tap Rescan or toggle Mode.");
++                }
++            }
++        };
++        mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS);
++
++        addLog("MidiManager openBluetoothDevice -> " + targetName + " (" + targetAddr
++                + ") devType=" + safeDeviceType(device)
++                + " bond=" + safeBondState(device));
++        openViaMidiManagerInternal(act, device, targetName, targetAddr, silent);
 +    }
 +
 +    private static void openViaMidiManagerInternal(Activity act, BluetoothDevice device,
@@ -1518,13 +1923,13 @@ index 0000000..8e65ccd
 +                cancelConnectTimeout();
 +                connecting = false;
 +                if (midiDevice == null) {
-+                    addLog("ERR fallback openBluetoothDevice returned NULL for " + targetAddr);
++                    addLog("ERR openBluetoothDevice returned NULL for " + targetAddr);
 +                    finishConnectError(act, silent, "Could not open BLE MIDI on " + targetName + ".");
 +                    return;
 +                }
 +
 +                MidiDeviceInfo info = midiDevice.getInfo();
-+                addLog("Fallback openBluetoothDevice OK: " + describeDeviceInfo(info));
++                addLog("openBluetoothDevice OK: " + describeDeviceInfo(info));
 +                int portCount = info != null ? info.getOutputPortCount() : 0;
 +                if (portCount <= 0) {
 +                    try { midiDevice.close(); } catch (Throwable ignored) {}
@@ -1556,7 +1961,7 @@ index 0000000..8e65ccd
 +                            opened++;
 +                        }
 +                    } catch (Throwable t) {
-+                        addLog("ERR fallback openOutputPort(" + portIndex + "): " + t.getMessage());
++                        addLog("ERR openOutputPort(" + portIndex + "): " + t.getMessage());
 +                    }
 +                }
 +
@@ -1568,12 +1973,12 @@ index 0000000..8e65ccd
 +
 +                openMidiDevice = midiDevice;
 +                openMidiDeviceId = info != null ? info.getId() : -1;
-+                markConnected(act, targetName, targetAddr, "MidiManager", silent);
++                markConnected(act, targetName, targetAddr, "MidiMgr", silent);
 +            }, mainHandler);
 +        } catch (Throwable t) {
 +            cancelConnectTimeout();
 +            connecting = false;
-+            addLog("ERR fallback openBluetoothDevice: " + t.getMessage());
++            addLog("ERR openBluetoothDevice: " + t.getMessage());
 +            finishConnectError(act, silent, "Error connecting to " + targetName + ".");
 +        }
 +    }
@@ -1581,11 +1986,13 @@ index 0000000..8e65ccd
 +    private static void markConnected(Activity act, String targetName, String targetAddr,
 +                                      String mode, boolean silent) {
 +        cancelConnectTimeout();
++        cancelStepTimer();
 +        connecting = false;
 +        connected = true;
 +        enabled = true;
 +        connectedName = targetName;
 +        connectedAddress = targetAddr != null ? targetAddr : "";
++        activeModeLabel = mode;
 +
 +        try {
 +            act.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -1602,9 +2009,9 @@ index 0000000..8e65ccd
 +        if (!silent) {
 +            if (statusLabel != null) {
 +                statusLabel.setText("Connected (" + mode + "): " + connectedName
-+                        + " — step on a pedal to check RX counters below, or tap Close.");
++                        + " — step on a pedal to check RX counters below, or toggle Mode.");
 +            }
-+            Toast.makeText(act, "BLE MIDI connected: " + connectedName, Toast.LENGTH_SHORT).show();
++            Toast.makeText(act, "BLE MIDI connected (" + mode + "): " + connectedName, Toast.LENGTH_SHORT).show();
 +        }
 +    }
 +
@@ -1618,17 +2025,20 @@ index 0000000..8e65ccd
 +    private static void closeActiveGatt() {
 +        BluetoothGatt g = activeGatt;
 +        activeGatt = null;
++        activeMidiChar = null;
 +        if (g != null) {
 +            try { g.disconnect(); } catch (Throwable ignored) {}
 +            try { g.close(); } catch (Throwable ignored) {}
++            lastGattCloseMs = System.currentTimeMillis();
 +        }
 +    }
 +
 +    private static void disconnectInternal(boolean clearSaved) {
 +        gattGeneration++;
++        handshakeStep = STEP_NONE;
 +        cancelConnectTimeout();
++        cancelStepTimer();
 +        connecting = false;
-+        pendingDevice = null;
 +        closeActiveGatt();
 +
 +        for (MidiOutputPort port : openOutputPorts) {
@@ -1647,7 +2057,11 @@ index 0000000..8e65ccd
 +        connected = false;
 +        connectedName = "";
 +        connectedAddress = "";
++        activeModeLabel = "";
 +        if (clearSaved) {
++            pendingDevice = null;
++            pendingName = "";
++            pendingAddr = "";
 +            Activity act = activityRef.get();
 +            if (act != null) {
 +                try {
@@ -4642,7 +5056,7 @@ index 60e2e4a..024a43b 100644
        for (const auto& [modelId, modelData] : block->modelCache) {
          // Only models the block's tone still references are persisted: the
 diff --git a/plugin/src/StandaloneAudioSettings.cpp b/plugin/src/StandaloneAudioSettings.cpp
-index 3303d27..d362142 100644
+index 3303d27..5f03ccf 100644
 --- a/plugin/src/StandaloneAudioSettings.cpp
 +++ b/plugin/src/StandaloneAudioSettings.cpp
 @@ -6,6 +6,7 @@
@@ -4920,7 +5334,7 @@ index 3303d27..d362142 100644
 +    const auto addr = bleMidiConnectedAddress();
 +    const auto name = bleMidiConnectedName();
 +    bleIn->setProperty("id", juce::String(kBleMidiInputPrefix) + addr);
-+    bleIn->setProperty("name", "BLE MIDI Â· " + (name.isNotEmpty() ? name : addr));
++    bleIn->setProperty("name", juce::String(juce::CharPointer_UTF8("BLE MIDI \xc2\xb7 ")) + (name.isNotEmpty() ? name : addr));
 +    bleIn->setProperty("enabled", bleMidiIsEnabled());
 +    midiInputs.add(juce::var(bleIn));
 +  }
