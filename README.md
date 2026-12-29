@@ -2,9 +2,12 @@ TONE3000 Mobile - Open Source Neural Amp & FX Platform
 
 🎸 About / 關於專案
 TONE3000 Mobile is a high-performance, ultra-low latency digital guitar/bass multi-effects and neural amp simulation platform designed for Android stage performance, practice, and mobile recording. Built on top of modern Neural Amp Modeler (NAM) architecture with direct USB audio streaming and BLE-MIDI hardware integration.
+
 TONE3000 Mobile 是一款高效能、超低延遲的數位吉他/貝斯綜合效果器與神經擴大機模擬平台，專為 Android 舞台演出、日常練習與行動錄音而設計。基於現代神經擴大機模擬 (NAM) 架構，並整合了直接 USB 音訊串流與藍牙 MIDI (BLE-MIDI) 硬體控制。
+
 ✨ Key Features / 核心特色
 Direct USB Audio Engine: Bypasses Android system audio latency for real-time amp modeling (Hotone Jogg & UAC1 class-compliant audio interfaces supported).
+
 Direct USB 音訊引擎：繞過 Android 系統音訊延遲，實現即時箱頭模擬（支援 Hotone Jogg 及各類 UAC1 標準音效介面）。
 BLE-MIDI Footcontroller Integration: Native Bluetooth GATT support for wireless footswitches like M-VAVE Chocolate Plus (no OS bonding required, avoids virtual keyboard conflicts).
 藍牙 MIDI 腳踏板整合：原生支援藍牙 GATT 連線，完美對應 M-VAVE Chocolate Plus 等無線腳踏板（無需系統配對，不佔用虛擬鍵盤模式）。
