@@ -2999,7 +2999,7 @@ index 831529d..39d7edc 100644
    // input-gain (what the model actually receives), output post mix + Out
 diff --git a/plugin/include/DelayEngine.h b/plugin/include/DelayEngine.h
 new file mode 100644
-index 0000000..bd071bd
+index 0000000..bad32e7
 --- /dev/null
 +++ b/plugin/include/DelayEngine.h
 @@ -0,0 +1,255 @@
@@ -3014,8 +3014,8 @@ index 0000000..bd071bd
 +
 +// Self-contained, zero-dependency C++20 delay engine (wet-only output; Processor
 +// handles dry/wet Mix blend and Trails bypass):
-+//   0: Dd3        - Boss DD-3 Digital Delay (12..800 ms, crisp digital repeats)
-+//   1: CarbonCopy - MXR Carbon Copy Analog BBD Delay (20..600 ms, 3-pole dark LPF + BBD sat + Mod)
++//   0: Dd3        - Digital Delay (12..800 ms, crisp digital repeats)
++//   1: CarbonCopy - Analog BBD Delay (20..600 ms, 3-pole dark LPF + BBD sat + Mod)
 +class DelayEngine {
 +public:
 +  enum class Model {
@@ -3153,7 +3153,7 @@ index 0000000..bd071bd
 +      buf_[1][static_cast<size_t>(writeIdx_)] = flushDenorm(dcOutR);
 +      if (++writeIdx_ >= bufSize_) writeIdx_ = 0;
 +
-+      // Output tone filter (DD-3 crisp high cut; Carbon Copy already darkened in loop).
++      // Output tone filter (Digital Delay crisp high cut; Analog BBD already darkened in loop).
 +      float wetL = tapL;
 +      float wetR = tapR;
 +      if (!isBbd) {
@@ -3399,7 +3399,7 @@ index c2644a6..977b22d 100644
  };
 diff --git a/plugin/include/ReverbEngine.h b/plugin/include/ReverbEngine.h
 new file mode 100644
-index 0000000..906a7c8
+index 0000000..c37fe66
 --- /dev/null
 +++ b/plugin/include/ReverbEngine.h
 @@ -0,0 +1,454 @@
@@ -3413,12 +3413,12 @@ index 0000000..906a7c8
 +namespace t3k {
 +
 +// Self-contained, zero-dependency C++20 reverb engine modeling:
-+//   0: HolyGrailSpring  - EHX Holy Grail Max (Spring mode: metallic spring chirp + tank)
-+//   1: HolyGrailHall    - EHX Holy Grail Max (Hall mode: lush Dattorro Figure-8 space)
-+//   2: HolyGrailPlate   - EHX Holy Grail Max (Plate mode: dense smooth studio plate)
-+//   3: HolyGrailReverse - EHX Holy Grail Max (Reverse mode: dual-window equal-power swell)
-+//   4: BossFrv1         - Boss FRV-1 '63 Fender Reverb (tube Dwell + 8-stage dispersive drip + Tone)
-+//   5: EhxShimmer       - Classic +12 semitone (octave-up) Shimmer in Dattorro Figure-8 Hall
++//   0: HolyGrailSpring  - Classic Spring (metallic spring chirp + tank)
++//   1: HolyGrailHall    - Ambient Hall (lush Figure-8 concert hall space)
++//   2: HolyGrailPlate   - Studio Plate (dense smooth studio plate)
++//   3: HolyGrailReverse - Reverse Swell (dual-window equal-power swell)
++//   4: BossFrv1         - Vintage Spring ('63 tube dwell + 8-stage dispersive drip + Tone)
++//   5: EhxShimmer       - Celestial Shimmer (+12 semitone octave-up in Figure-8 Hall)
 +class ReverbEngine {
 +public:
 +  enum class Model {
@@ -4561,7 +4561,7 @@ index 1f8373b..becef72 100644
    // land before this block's cached-parameter refresh below.
    midiMapper.processMidi(midi);
 diff --git a/plugin/src/ProcessorChain.cpp b/plugin/src/ProcessorChain.cpp
-index 8262dde..8909f14 100644
+index 8262dde..6eee6ce 100644
 --- a/plugin/src/ProcessorChain.cpp
 +++ b/plugin/src/ProcessorChain.cpp
 @@ -334,6 +334,140 @@ std::string TONE3000Processor::loadTone(const juce::String& toneJsonString,
@@ -4586,15 +4586,15 @@ index 8262dde..8909f14 100644
 +    models.add(juce::var(m.get()));
 +  };
 +  if (isDelay) {
-+    addM(0, "Boss DD-3 (Digital Delay)");
-+    addM(1, "MXR Carbon Copy (Analog)");
++    addM(0, "Digital Delay");
++    addM(1, "Analog BBD Delay");
 +  } else {
-+    addM(0, "EHX Holy Grail \xc2\xb7 Spring");
-+    addM(1, "EHX Holy Grail \xc2\xb7 Hall");
-+    addM(2, "EHX Holy Grail \xc2\xb7 Plate");
-+    addM(3, "EHX Holy Grail \xc2\xb7 Reverse");
-+    addM(4, "Boss FRV-1 ('63 Spring)");
-+    addM(5, "EHX Shimmer (+1 Oct)");
++    addM(0, "Classic Spring");
++    addM(1, "Ambient Hall");
++    addM(2, "Studio Plate");
++    addM(3, "Reverse Swell");
++    addM(4, "Vintage Spring");
++    addM(5, "Celestial Shimmer (+1 Oct)");
 +  }
 +  tone->setProperty("models", models);
 +  return juce::JSON::toString(juce::var(tone.get()));
@@ -6318,7 +6318,7 @@ index 695abe4..60e131f 100644
  }
  
 diff --git a/plugin/ui/core/Help.cpp b/plugin/ui/core/Help.cpp
-index 46733ce..dc3efa9 100644
+index 46733ce..3850427 100644
 --- a/plugin/ui/core/Help.cpp
 +++ b/plugin/ui/core/Help.cpp
 @@ -177,6 +177,8 @@ std::map<Key, String> buildTable() {
@@ -6326,7 +6326,7 @@ index 46733ce..dc3efa9 100644
  
    // Chain gallery
 +  t[Key::addBuiltinFx] =
-+      U("Built-in FX: add a zero-latency Delay (DD-3 / Carbon Copy) or Reverb (Holy Grail Max / FRV-1 / Shimmer) pedal offline.");
++      U("Built-in FX: add a zero-latency Delay (Digital Delay / Analog BBD Delay) or Reverb (Studio Plate / Vintage Spring / Celestial Shimmer) pedal offline.");
    t[Key::addTile] =
        U("Add Tone: browse TONE3000 for this slot, or drop a .nam or IR .wav file (or a folder of them). Right-click: paste / load file · drag: move.");
    t[Key::closeToneBrowser] = U("Close: back to the chain.");
@@ -6343,9 +6343,9 @@ index 46733ce..dc3efa9 100644
    t[Key::modelSelectSignedOut] = U("Models: sign in to TONE3000 to switch models.");
    t[Key::backToChain] = U("Back: chain overview.");
 +  t[Key::fxTrails] = U("Trails: on keeps delay/reverb tails ringing when bypassed; off hard-cuts and resets.");
-+  t[Key::fxTime] = knobDesktop("Time / Dwell", "delay time, pre-delay, reverse swell window, or FRV-1 spring dwell.");
++  t[Key::fxTime] = knobDesktop("Time / Dwell", "delay time, pre-delay, reverse swell window, or Vintage Spring dwell.");
 +  t[Key::fxFeedback] = knobDesktop("Feedback / Decay", "delay repeats or reverb decay tail length.");
-+  t[Key::fxTone] = knobDesktop("Tone / Damp", "dark BBD roll-off, high damping, or Fender bright tilt.");
++  t[Key::fxTone] = knobDesktop("Tone / Damp", "dark BBD roll-off, high damping, or vintage bright tilt.");
 +  t[Key::fxMod] = U("Mod: toggle chorus/tank modulation for this pedal.");
 +  t[Key::fxModDepth] = knobDesktop("Mod Depth", "depth of BBD delay vibrato or reverb tank modulation.");
 +  t[Key::fxModel] = U("Pedal Mode: switch built-in delay or reverb algorithm.");
@@ -7614,7 +7614,7 @@ index 8faeb64..b5a1b2e 100644
    std::unique_ptr<BrowsePanel> browsePanel_;
  };
 diff --git a/plugin/ui/views/block/BlockCard.cpp b/plugin/ui/views/block/BlockCard.cpp
-index e3a0261..879c02b 100644
+index e3a0261..e1d636d 100644
 --- a/plugin/ui/views/block/BlockCard.cpp
 +++ b/plugin/ui/views/block/BlockCard.cpp
 @@ -3,6 +3,8 @@
@@ -7679,31 +7679,31 @@ index e3a0261..879c02b 100644
 +  const int m = block.params.fxModel;
 +  if (block.isDelay()) {
 +    if (m == 1) {
-+      return {"MXR CARBON COPY", "Analog BBD Delay \xc2\xb7 20-600 ms", "Time", "Regen", "Tone",
++      return {"ANALOG BBD DELAY", "Warm BBD \xc2\xb7 20-600 ms", "Time", "Regen", "Tone",
 +              &scales::carbonCopyMs(), true};
 +    }
-+    return {"BOSS DD-3", "Digital Delay \xc2\xb7 12-800 ms", "Time", "F.Back", "Tone",
++    return {"DIGITAL DELAY", "Crisp Digital \xc2\xb7 12-800 ms", "Time", "F.Back", "Tone",
 +            &scales::dd3Ms(), true};
 +  }
 +  switch (m) {
 +    case 0:
-+      return {"HOLY GRAIL \xc2\xb7 SPRING", "EHX Classic Spring Tank", "Pre-Dly", "Decay", "Tone",
++      return {"CLASSIC SPRING", "Classic Spring Tank", "Pre-Dly", "Decay", "Tone",
 +              &scales::percent(), false};
 +    case 1:
-+      return {"HOLY GRAIL \xc2\xb7 HALL", "Dattorro Figure-8 Hall", "Pre-Dly", "Decay", "Damp",
++      return {"AMBIENT HALL", "Figure-8 Concert Hall", "Pre-Dly", "Decay", "Damp",
 +              &scales::percent(), true};
 +    case 2:
-+      return {"HOLY GRAIL \xc2\xb7 PLATE", "Dattorro Studio Plate", "Pre-Dly", "Decay", "Damp",
++      return {"STUDIO PLATE", "Dense Studio Plate", "Pre-Dly", "Decay", "Damp",
 +              &scales::percent(), true};
 +    case 3:
-+      return {"HOLY GRAIL \xc2\xb7 REVERSE", "Dual Equal-Power Reverse Swell", "Swell", "Decay", "Tone",
++      return {"REVERSE SWELL", "Dual Equal-Power Reverse Swell", "Swell", "Decay", "Tone",
 +              &scales::percent(), false};
 +    case 4:
-+      return {"BOSS FRV-1", "'63 Tube Spring Simulation", "Dwell", "Mixer", "Tone",
++      return {"VINTAGE SPRING", "'63 Tube Spring Tank", "Dwell", "Mixer", "Tone",
 +              &scales::percent(), false};
 +    case 5:
 +    default:
-+      return {"EHX SHIMMER", "Classic +1 Octave Harmonic Reverb", "Pre-Dly", "Decay", "Tone",
++      return {"CELESTIAL SHIMMER", "+1 Octave Harmonic Reverb", "Pre-Dly", "Decay", "Tone",
 +              &scales::percent(), true};
 +  }
 +}
@@ -8319,7 +8319,7 @@ index 13ebf36..7ae7418 100644
  
  }  // namespace t3k::ui
 diff --git a/plugin/ui/views/gallery/AddTile.cpp b/plugin/ui/views/gallery/AddTile.cpp
-index 32258ec..706bb34 100644
+index 32258ec..76382a2 100644
 --- a/plugin/ui/views/gallery/AddTile.cpp
 +++ b/plugin/ui/views/gallery/AddTile.cpp
 @@ -1,13 +1,53 @@
@@ -8416,15 +8416,15 @@ index 32258ec..706bb34 100644
 +    juce::MessageManager::callAsync([cb, id, kind, model] { cb(id, kind, model); });
 +  };
 +  std::vector<ContextMenu::Item> items{
-+      {juce::String::fromUTF8("Delay \xc2\xb7 Boss DD-3"), Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Delay \xc2\xb7 Digital Delay"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("delay", 0); }},
-+      {juce::String::fromUTF8("Delay \xc2\xb7 MXR Carbon Copy"), Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Delay \xc2\xb7 Analog BBD Delay"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("delay", 1); }},
-+      {juce::String::fromUTF8("Reverb \xc2\xb7 EHX Holy Grail Max"), Icon::Plus, help::Key::fxModel,
-+       [addBuiltin] { addBuiltin("reverb", 0); }},
-+      {juce::String::fromUTF8("Reverb \xc2\xb7 Boss FRV-1 ('63 Spring)"), Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Reverb \xc2\xb7 Studio Plate"), Icon::Plus, help::Key::fxModel,
++       [addBuiltin] { addBuiltin("reverb", 2); }},
++      {juce::String::fromUTF8("Reverb \xc2\xb7 Vintage Spring"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 4); }},
-+      {juce::String::fromUTF8("Reverb \xc2\xb7 EHX Shimmer (+1 Oct)"), Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Reverb \xc2\xb7 Celestial Shimmer (+1 Oct)"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 5); }},
 +  };
 +  fxMenu_ = std::make_unique<ContextMenu>(std::move(items), kFxMenuMetrics);
@@ -8440,15 +8440,15 @@ index 32258ec..706bb34 100644
 +    juce::MessageManager::callAsync([cb, id, kind, model] { cb(id, kind, model); });
 +  };
    std::vector<ContextMenu::Item> items{
-+      {juce::String::fromUTF8("Delay \xc2\xb7 Boss DD-3"), Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Delay \xc2\xb7 Digital Delay"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("delay", 0); }},
-+      {juce::String::fromUTF8("Delay \xc2\xb7 MXR Carbon Copy"), Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Delay \xc2\xb7 Analog BBD Delay"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("delay", 1); }},
-+      {juce::String::fromUTF8("Reverb \xc2\xb7 EHX Holy Grail Max"), Icon::Plus, help::Key::fxModel,
-+       [addBuiltin] { addBuiltin("reverb", 0); }},
-+      {juce::String::fromUTF8("Reverb \xc2\xb7 Boss FRV-1 ('63 Spring)"), Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Reverb \xc2\xb7 Studio Plate"), Icon::Plus, help::Key::fxModel,
++       [addBuiltin] { addBuiltin("reverb", 2); }},
++      {juce::String::fromUTF8("Reverb \xc2\xb7 Vintage Spring"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 4); }},
-+      {juce::String::fromUTF8("Reverb \xc2\xb7 EHX Shimmer (+1 Oct)"), Icon::Plus, help::Key::fxModel,
++      {juce::String::fromUTF8("Reverb \xc2\xb7 Celestial Shimmer (+1 Oct)"), Icon::Plus, help::Key::fxModel,
 +       [addBuiltin] { addBuiltin("reverb", 5); }},
        {"Paste", Icon::ClipboardPaste, help::Key::pasteBlock,
 -       [this] { if (onPaste) onPaste(blockId()); }, /*disabled=*/!canPaste_},
@@ -8679,7 +8679,7 @@ index a2e055f..d3cf144 100644
    std::function<void(const std::string& afterBlockId)> onSetBranch;
    std::function<void()> onClearBranch;
 diff --git a/plugin/ui/views/gallery/ToneTile.cpp b/plugin/ui/views/gallery/ToneTile.cpp
-index f7c9939..b25c1fe 100644
+index f7c9939..c8eabcc 100644
 --- a/plugin/ui/views/gallery/ToneTile.cpp
 +++ b/plugin/ui/views/gallery/ToneTile.cpp
 @@ -1,6 +1,9 @@
@@ -8717,15 +8717,15 @@ index f7c9939..b25c1fe 100644
  
 +static juce::String builtinDisplayTitle(const ChainItem& block) {
 +  if (block.isDelay())
-+    return block.params.fxModel == 1 ? "MXR Carbon Copy" : "Boss DD-3";
++    return block.params.fxModel == 1 ? "Analog BBD Delay" : "Digital Delay";
 +  if (block.isReverb()) {
 +    switch (block.params.fxModel) {
-+      case 0: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Spring");
-+      case 1: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Hall");
-+      case 2: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Plate");
-+      case 3: return juce::String::fromUTF8("Holy Grail \xc2\xb7 Reverse");
-+      case 4: return "Boss FRV-1";
-+      case 5: return "EHX Shimmer";
++      case 0: return "Classic Spring";
++      case 1: return "Ambient Hall";
++      case 2: return "Studio Plate";
++      case 3: return "Reverse Swell";
++      case 4: return "Vintage Spring";
++      case 5: return "Celestial Shimmer";
 +      default: return "Built-in Reverb";
 +    }
 +  }
@@ -8734,14 +8734,14 @@ index f7c9939..b25c1fe 100644
 +
 +static juce::String builtinChipLabel(const ChainItem& block) {
 +  if (block.isDelay())
-+    return block.params.fxModel == 1 ? "CARBON COPY" : "DD-3 DELAY";
++    return block.params.fxModel == 1 ? "BBD DLY" : "DIGI DLY";
 +  if (block.isReverb()) {
 +    switch (block.params.fxModel) {
-+      case 0: return "HG SPRING";
-+      case 1: return "HG HALL";
-+      case 2: return "HG PLATE";
-+      case 3: return "HG REVERSE";
-+      case 4: return "FRV-1";
++      case 0: return "SPRING";
++      case 1: return "HALL";
++      case 2: return "PLATE";
++      case 3: return "REVERSE";
++      case 4: return "V.SPRING";
 +      case 5: return "SHIMMER";
 +      default: return "REVERB";
 +    }
