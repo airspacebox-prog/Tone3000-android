@@ -300,15 +300,20 @@ export function PatchStudioView({
                 </div>
                 <p>
                   {isExactVerifiedPreset
-                    ? 'Patch v5.2（釋出版）：內建 Delay / Reverb 全面去商標化更名並同步更新效果器方塊簡稱 — Delay（Digital Delay / DIGI DLY、Analog BBD Delay / BBD DLY）、Reverb（Classic Spring / SPRING、Ambient Hall / HALL、Studio Plate / PLATE、Reverse Swell / REVERSE、Vintage Spring / V.SPRING、Celestial Shimmer / SHIMMER）；AddTile 選單的 Studio Plate 直接開啟 Plate 模式（index 2），舊 Preset（fxModel 數值）100% 相容。完整保留 BLE-MIDI 1.0 Direct GATT 握手與 Mode: GATT / MidiMgr 即時切換按鈕、UTF-8 「BLE MIDI ·」修復、Preset PC / MIDI Mapping CC 顯示與即時自動存檔、方塊「插入」圖示、Android SAF 資料夾同步、單聲道方塊 270 × 270 px、Delay/Reverb 標籤 ×2。已通過全新 clone 零缺檔驗證。'
+                    ? 'Patch v5.3（內含 8 組自訂原廠預設）：完整保留 v5.2 所有音訊、BLE-MIDI 與 UI 修復，並以 GIT binary patch 內嵌 8 組 .t3kpreset（Diezel VH4、Fender reverb 1977、Gibson GA20、Matchless C30、Mesa sandman、MS bluebreak rock、MS JTM100、Soldano 100）至 resources/factory-presets/；同時更新 PresetManager.cpp，讓覆蓋安裝更新 APK 時會自動補齊新增或變更的預設，無需清除應用程式資料。下方預覽為程式碼 Diff（不含二進位區段），點擊下載按鈕可取得含 8 組預設的完整補丁。'
                     : '切換回預設參數（全選 6 項、192 frames、4 URB、允許 44.1 kHz）即可匯出經過 git apply 與 g++ 實測的完整補丁。'}
                 </p>
               </div>
               <DiffViewer
                 title="tone3000-hotone-jogg-usb-direct.patch"
-                subtitle={`包含 ${selectedFixIds.length} 項修復 · +${diffStats.added} / -${diffStats.removed} 行`}
+                subtitle={
+                  isExactVerifiedPreset
+                    ? `包含 ${selectedFixIds.length} 項修復 + 8 組內嵌 .t3kpreset · 程式碼 +${diffStats.added} / -${diffStats.removed} 行`
+                    : `包含 ${selectedFixIds.length} 項修復 · +${diffStats.added} / -${diffStats.removed} 行`
+                }
                 content={fullPatch}
                 filename="tone3000-hotone-jogg-usb-direct.patch"
+                downloadUrl={isExactVerifiedPreset ? '/tone3000-hotone-jogg-usb-direct.patch' : undefined}
                 maxHeightClass="max-h-[620px]"
               />
             </div>

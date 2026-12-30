@@ -7,6 +7,7 @@ interface DiffViewerProps {
   subtitle?: string;
   content: string;
   filename: string;
+  downloadUrl?: string;
   maxHeightClass?: string;
 }
 
@@ -15,6 +16,7 @@ export function DiffViewer({
   subtitle,
   content,
   filename,
+  downloadUrl,
   maxHeightClass = 'max-h-[540px]',
 }: DiffViewerProps) {
   const [copied, setCopied] = useState(false);
@@ -48,14 +50,25 @@ export function DiffViewer({
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
             {copied ? '已複製' : '複製內容'}
           </button>
-          <button
-            type="button"
-            onClick={() => downloadTextFile(filename, content)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B0F17] bg-amber-500 hover:bg-amber-400 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            下載 {filename}
-          </button>
+          {downloadUrl ? (
+            <a
+              href={downloadUrl}
+              download={filename}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B0F17] bg-amber-500 hover:bg-amber-400 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              下載 {filename}
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={() => downloadTextFile(filename, content)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0B0F17] bg-amber-500 hover:bg-amber-400 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              下載 {filename}
+            </button>
+          )}
         </div>
       </div>
       <div className={`overflow-auto ${maxHeightClass} p-4 text-xs leading-relaxed font-mono`}>

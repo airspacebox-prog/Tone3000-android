@@ -117,6 +117,20 @@ export default function App() {
   };
 
   const handleDownloadPatch = () => {
+    const isExactVerifiedPreset =
+      selectedFixIds.length === FIX_MODULES.length &&
+      params.bufferFrames === 192 &&
+      params.urbsInFlight === 4 &&
+      params.allow44100;
+    if (isExactVerifiedPreset) {
+      const link = document.createElement('a');
+      link.href = '/tone3000-hotone-jogg-usb-direct.patch';
+      link.download = 'tone3000-hotone-jogg-usb-direct.patch';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return;
+    }
     const content = buildUnifiedPatch(selectedFixIds, params);
     downloadTextFile('tone3000-hotone-jogg-usb-direct.patch', content);
   };
